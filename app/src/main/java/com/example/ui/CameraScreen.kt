@@ -3,8 +3,12 @@ package com.example.ui
 import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
+import android.graphics.ColorMatrixColorFilter
+import android.graphics.Matrix
+import android.graphics.RectF
 import android.graphics.SurfaceTexture
 import android.os.Build
+import android.util.Size
 import android.view.Surface
 import android.view.TextureView
 import android.view.WindowManager
@@ -24,7 +28,6 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
@@ -48,11 +51,14 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asComposeRenderEffect
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
@@ -68,12 +74,17 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.R
+import com.example.ai.AiPhotoEditorViewModel
 import com.example.camera.model.AspectRatioOption
+import com.example.camera.model.CameraFilter
 import com.example.camera.model.CameraMode
 import com.example.camera.model.CameraUiState
 import com.example.camera.model.MoreSubMode
+import com.example.camera.processing.ImageProcessingPipeline
 import com.example.camera.viewmodel.CameraViewModel
+import com.example.ui.components.AiPhotoEditorSheet
 import com.example.ui.components.DraggableFloatingShutter
 import com.example.ui.components.FilterStripBar
 import com.example.ui.components.HardwareDiagnosticsSheet
@@ -105,6 +116,7 @@ fun CameraScreen(
     val lifecycleOwner = LocalLifecycleOwner.current
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val previewAspectRatio by viewModel.previewAspectRatio.collectAsStateWithLifecycle()
+    val previewSize by viewModel.previewSize.collectAsStateWithLifecycle()
 
     val requiredPermissions = rememberRequiredPermissions()
     val permissionLauncher = rememberLauncherForActivityResult(
@@ -176,6 +188,7 @@ fun CameraScreen(
             onSetVideoResFps = viewModel::setVideoResolutionAndFps,
             onSetVideoFormat = viewModel::setVideoFormat,
             onSetVideoBitrate = viewModel::setVideoBitrate,
+            onToggleOis = viewModel::setOisEnabled,
             onRequestLocationTag = {
                 if (!hasPermission(context, Manifest.permission.ACCESS_COARSE_LOCATION)) {
                     locationPermissionLauncher.launch(Manifest.permission.ACCESS_COARSE_LOCATION)
@@ -228,6 +241,7 @@ fun CameraScreen(
                         CameraViewfinderArea(
                             uiState = uiState,
                             previewAspectRatio = previewAspectRatio,
+                            previewSize = previewSize,
                             viewModel = viewModel,
                             context = context,
                             modifier = Modifier
@@ -279,6 +293,7 @@ fun CameraScreen(
                     CameraViewfinderArea(
                         uiState = uiState,
                         previewAspectRatio = previewAspectRatio,
+                        previewSize = previewSize,
                         viewModel = viewModel,
                         context = context,
                         modifier = Modifier
@@ -369,6 +384,7 @@ fun CameraScreen(
             onSelectResFps = viewModel::setVideoResolutionAndFps,
             onSelectFormat = viewModel::setVideoFormat,
             onSelectBitrate = viewModel::setVideoBitrate,
+            onToggleOis = { viewModel.setOisEnabled(!uiState.settings.oisEnabled) },
             onToggleEis = { viewModel.updateSettings { it.copy(eisEnabled = !it.eisEnabled) } },
             onToggleHorizonLock = {
                 viewModel.updateSettings {
@@ -392,7 +408,18 @@ fun CameraScreen(
     if (uiState.showQuickPreviewSheet) {
         QuickPreviewSheet(
             uiState = uiState,
+            onOpenAiEditor = { uri -> viewModel.openAiEditor(uri) },
             onDismiss = { viewModel.setQuickPreviewSheetVisible(false) }
+        )
+    }
+
+    if (uiState.showAiEditorSheet) {
+        val aiEditorViewModel: AiPhotoEditorViewModel = viewModel()
+        AiPhotoEditorSheet(
+            targetUri = uiState.aiEditorTargetUri,
+            editorViewModel = aiEditorViewModel,
+            onSaveEditedJpeg = viewModel::saveAiEditedJpeg,
+            onDismiss = { viewModel.closeAiEditor() }
         )
     }
 }
@@ -401,6 +428,7 @@ fun CameraScreen(
 private fun CameraViewfinderArea(
     uiState: CameraUiState,
     previewAspectRatio: Float,
+    previewSize: Size,
     viewModel: CameraViewModel,
     context: Context,
     modifier: Modifier = Modifier
@@ -410,6 +438,22 @@ private fun CameraViewfinderArea(
         (uiState.activeMode == CameraMode.MORE &&
             (uiState.activeMoreSubMode == MoreSubMode.SLOW_MO ||
                 uiState.activeMoreSubMode == MoreSubMode.TIME_LAPSE))
+
+    val displayRotation = getDisplayRotation(context)
+    val sensorOrientationDeg = uiState.activeCamera?.sensorOrientationDeg ?: 90
+    val latestPreviewSize by rememberUpdatedState(previewSize)
+    val latestSensorOrientation by rememberUpdatedState(sensorOrientationDeg)
+
+    val liveFilterEffect = remember(uiState.activeFilter) {
+        if (uiState.activeFilter != CameraFilter.ORIGINAL && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val matrix = ImageProcessingPipeline.colorMatrixForFilter(uiState.activeFilter)
+            android.graphics.RenderEffect
+                .createColorFilterEffect(ColorMatrixColorFilter(matrix))
+                .asComposeRenderEffect()
+        } else {
+            null
+        }
+    }
 
     Box(
         modifier = modifier
@@ -442,69 +486,139 @@ private fun CameraViewfinderArea(
             1f
         }
 
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .aspectRatio(previewAspectRatio.coerceIn(0.55f, 1.85f), matchHeightConstraintsFirst = true)
-                .clipToBounds()
+        BoxWithConstraints(
+            modifier = Modifier.fillMaxSize(),
+            contentAlignment = Alignment.Center
         ) {
-            AndroidView(
-                factory = { ctx ->
-                    TextureView(ctx).apply {
-                        surfaceTextureListener = object : TextureView.SurfaceTextureListener {
-                            override fun onSurfaceTextureAvailable(
-                                surface: SurfaceTexture,
-                                width: Int,
-                                height: Int
-                            ) {
-                                viewModel.onSurfaceTextureAvailable(surface, getDisplayRotation(ctx))
-                            }
-
-                            override fun onSurfaceTextureSizeChanged(
-                                surface: SurfaceTexture,
-                                width: Int,
-                                height: Int
-                            ) = Unit
-
-                            override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean {
-                                viewModel.onSurfaceTextureDestroyed()
-                                return true
-                            }
-
-                            override fun onSurfaceTextureUpdated(surface: SurfaceTexture) = Unit
-                        }
-                    }
-                },
-                modifier = Modifier
-                    .fillMaxSize()
-                    .graphicsLayer {
-                        scaleX = eisScale
-                        scaleY = eisScale
-                        translationX = uiState.telemetry.eisOffsetX * size.width
-                        translationY = uiState.telemetry.eisOffsetY * size.height
-                        rotationZ = uiState.telemetry.horizonCompensationDeg
-                    }
-                    .testTag("camera_texture_view")
-            )
-
-            if (uiState.isCapturing) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .background(ObsidianCanvas.copy(alpha = 0.45f))
-                )
+            val availW = maxWidth
+            val availH = maxHeight
+            val isPortraitDisplay = displayRotation == Surface.ROTATION_0 ||
+                displayRotation == Surface.ROTATION_180
+            val selectedRatioOption = if (isVideo) {
+                uiState.settings.videoAspectRatio
+            } else {
+                uiState.settings.photoAspectRatio
             }
 
-            if (!isMoreGrid) {
-                ViewfinderOverlays(
-                    gridOverlay = uiState.settings.gridOverlay,
-                    showLevelOverlay = uiState.settings.levelEnabled,
-                    isEisActive = uiState.settings.eisEnabled,
-                    isHorizonLockActive = uiState.settings.horizonLockEnabled,
-                    eisCropMarginPercent = uiState.settings.eisCropMarginPercent,
-                    telemetry = uiState.telemetry,
-                    focusReticle = uiState.focusReticle
+            val availRatio = (availW.value / availH.value.coerceAtLeast(1f)).coerceIn(0.35f, 2.8f)
+            val targetRatio = when (selectedRatioOption) {
+                AspectRatioOption.RATIO_4_3 -> if (isPortraitDisplay) 3f / 4f else 4f / 3f
+                AspectRatioOption.RATIO_16_9 -> if (isPortraitDisplay) 9f / 16f else 16f / 9f
+                AspectRatioOption.RATIO_1_1 -> 1f
+                AspectRatioOption.RATIO_FULL -> availRatio
+            }.coerceIn(0.4f, 2.5f)
+
+            val (frameWidth, frameHeight) = if (availRatio > targetRatio) {
+                (availH * targetRatio) to availH
+            } else {
+                availW to (availW / targetRatio)
+            }
+
+            Box(
+                modifier = Modifier
+                    .width(frameWidth)
+                    .height(frameHeight)
+                    .clipToBounds()
+            ) {
+                AndroidView(
+                    factory = { ctx ->
+                        TextureView(ctx).apply {
+                            surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                                override fun onSurfaceTextureAvailable(
+                                    surface: SurfaceTexture,
+                                    width: Int,
+                                    height: Int
+                                ) {
+                                    val rot = getDisplayRotation(ctx)
+                                    viewModel.onSurfaceTextureAvailable(surface, rot)
+                                    configureTextureTransform(
+                                        textureView = this@apply,
+                                        viewWidth = width,
+                                        viewHeight = height,
+                                        bufferSize = latestPreviewSize,
+                                        sensorOrientationDeg = latestSensorOrientation,
+                                        displayRotation = rot
+                                    )
+                                }
+
+                                override fun onSurfaceTextureSizeChanged(
+                                    surface: SurfaceTexture,
+                                    width: Int,
+                                    height: Int
+                                ) {
+                                    configureTextureTransform(
+                                        textureView = this@apply,
+                                        viewWidth = width,
+                                        viewHeight = height,
+                                        bufferSize = latestPreviewSize,
+                                        sensorOrientationDeg = latestSensorOrientation,
+                                        displayRotation = getDisplayRotation(ctx)
+                                    )
+                                }
+
+                                override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean {
+                                    viewModel.onSurfaceTextureDestroyed()
+                                    return true
+                                }
+
+                                override fun onSurfaceTextureUpdated(surface: SurfaceTexture) = Unit
+                            }
+                        }
+                    },
+                    update = { textureView ->
+                        if (textureView.width > 0 && textureView.height > 0) {
+                            configureTextureTransform(
+                                textureView = textureView,
+                                viewWidth = textureView.width,
+                                viewHeight = textureView.height,
+                                bufferSize = previewSize,
+                                sensorOrientationDeg = sensorOrientationDeg,
+                                displayRotation = displayRotation
+                            )
+                        }
+                    },
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .graphicsLayer {
+                            scaleX = eisScale
+                            scaleY = eisScale
+                            translationX = uiState.telemetry.eisOffsetX * size.width
+                            translationY = uiState.telemetry.eisOffsetY * size.height
+                            rotationZ = uiState.telemetry.horizonCompensationDeg
+                            if (liveFilterEffect != null) {
+                                renderEffect = liveFilterEffect
+                            }
+                        }
+                        .testTag("camera_texture_view")
                 )
+
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S && uiState.activeFilter != CameraFilter.ORIGINAL) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(Color(uiState.activeFilter.swatchHex).copy(alpha = 0.14f))
+                    )
+                }
+
+                if (uiState.isCapturing) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(ObsidianCanvas.copy(alpha = 0.45f))
+                    )
+                }
+
+                if (!isMoreGrid) {
+                    ViewfinderOverlays(
+                        gridOverlay = uiState.settings.gridOverlay,
+                        showLevelOverlay = uiState.settings.levelEnabled,
+                        isEisActive = uiState.settings.eisEnabled,
+                        isHorizonLockActive = uiState.settings.horizonLockEnabled,
+                        eisCropMarginPercent = uiState.settings.eisCropMarginPercent,
+                        telemetry = uiState.telemetry,
+                        focusReticle = uiState.focusReticle
+                    )
+                }
             }
         }
 
@@ -546,7 +660,8 @@ private fun CameraViewfinderArea(
                     onSelectLens = viewModel::selectCameraDevice,
                     onZoomChange = viewModel::updateZoomRatio,
                     onToggleAiEnhance = viewModel::toggleAiEnhance,
-                    onToggleFilmLut = viewModel::toggleFilmLut
+                    onToggleFilmLut = viewModel::toggleFilmLut,
+                    onOpenAiEditor = { viewModel.openAiEditor() }
                 )
             }
             ProModeOverlay(
@@ -564,6 +679,7 @@ private fun CameraViewfinderArea(
                 onZoomChange = viewModel::updateZoomRatio,
                 onToggleAiEnhance = viewModel::toggleAiEnhance,
                 onToggleFilmLut = viewModel::toggleFilmLut,
+                onOpenAiEditor = { viewModel.openAiEditor() },
                 modifier = Modifier.align(Alignment.BottomCenter)
             )
         }
@@ -727,4 +843,51 @@ private fun getDisplayRotation(context: Context): Int {
         val wm = context.getSystemService(Context.WINDOW_SERVICE) as? WindowManager
         wm?.defaultDisplay?.rotation ?: Surface.ROTATION_0
     }
+}
+
+private fun configureTextureTransform(
+    textureView: TextureView,
+    viewWidth: Int,
+    viewHeight: Int,
+    bufferSize: Size,
+    sensorOrientationDeg: Int,
+    displayRotation: Int
+) {
+    if (viewWidth <= 0 || viewHeight <= 0 || bufferSize.width <= 0 || bufferSize.height <= 0) return
+
+    val viewW = viewWidth.toFloat()
+    val viewH = viewHeight.toFloat()
+    val matrix = Matrix()
+    val viewRect = RectF(0f, 0f, viewW, viewH)
+    val centerX = viewRect.centerX()
+    val centerY = viewRect.centerY()
+
+    val isPortraitDisplay = displayRotation == Surface.ROTATION_0 ||
+        displayRotation == Surface.ROTATION_180
+    val sensorIsRotated = sensorOrientationDeg == 90 || sensorOrientationDeg == 270
+    val swapDimensions = isPortraitDisplay == sensorIsRotated
+    val bufferDisplayW = (if (swapDimensions) bufferSize.height else bufferSize.width).toFloat()
+    val bufferDisplayH = (if (swapDimensions) bufferSize.width else bufferSize.height).toFloat()
+
+    if (displayRotation == Surface.ROTATION_90 || displayRotation == Surface.ROTATION_270) {
+        val bufferRect = RectF(0f, 0f, bufferSize.height.toFloat(), bufferSize.width.toFloat())
+        bufferRect.offset(centerX - bufferRect.centerX(), centerY - bufferRect.centerY())
+        matrix.setRectToRect(viewRect, bufferRect, Matrix.ScaleToFit.FILL)
+        val scale = maxOf(
+            viewH / bufferSize.height.toFloat(),
+            viewW / bufferSize.width.toFloat()
+        )
+        matrix.postScale(scale, scale, centerX, centerY)
+        matrix.postRotate((90 * (displayRotation - 2)).toFloat(), centerX, centerY)
+    } else {
+        if (displayRotation == Surface.ROTATION_180) {
+            matrix.postRotate(180f, centerX, centerY)
+        }
+        val targetPxPerBuf = maxOf(viewW / bufferDisplayW, viewH / bufferDisplayH)
+        val sx = (targetPxPerBuf * bufferDisplayW) / viewW
+        val sy = (targetPxPerBuf * bufferDisplayH) / viewH
+        matrix.postScale(sx, sy, centerX, centerY)
+    }
+
+    textureView.setTransform(matrix)
 }

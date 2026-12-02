@@ -23,6 +23,7 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.PhotoLibrary
 import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.Share
@@ -186,6 +187,7 @@ fun HardwareDiagnosticsSheet(
 @Composable
 fun QuickPreviewSheet(
     uiState: CameraUiState,
+    onOpenAiEditor: (Uri?) -> Unit,
     onDismiss: () -> Unit
 ) {
     val context = LocalContext.current
@@ -361,6 +363,28 @@ fun QuickPreviewSheet(
                     )
                     Spacer(modifier = Modifier.size(6.dp))
                     Text("Photo Picker")
+                }
+
+                if (!isVideoPreview) {
+                    Button(
+                        onClick = { onOpenAiEditor(previewUri) },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = DeepAmberContainer,
+                            contentColor = StudioAmber
+                        ),
+                        modifier = Modifier
+                            .weight(1f)
+                            .defaultMinSize(minHeight = 48.dp)
+                            .testTag("preview_ai_edit_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.AutoAwesome,
+                            contentDescription = stringResource(R.string.cd_ai_photo_editor),
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.size(6.dp))
+                        Text("AI Edit")
+                    }
                 }
 
                 if (previewUri != null) {

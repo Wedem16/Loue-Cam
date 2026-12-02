@@ -181,14 +181,18 @@ class MediaStoreRepository(private val context: Context) {
         }
     }
 
-    fun createVideoOutputTarget(prefix: String = "OPTIC600_VID"): VideoOutputTarget? {
-        val fileName = "${prefix}_${timestampFormatter.format(Date())}.mp4"
+    fun createVideoOutputTarget(
+        prefix: String = "OPTIC600_VID",
+        mimeType: String = "video/mp4",
+        extension: String = "mp4"
+    ): VideoOutputTarget? {
+        val fileName = "${prefix}_${timestampFormatter.format(Date())}.$extension"
         val resolver = context.contentResolver
 
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val values = ContentValues().apply {
                 put(MediaStore.Video.Media.DISPLAY_NAME, fileName)
-                put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
+                put(MediaStore.Video.Media.MIME_TYPE, mimeType)
                 put(MediaStore.Video.Media.RELATIVE_PATH, "${Environment.DIRECTORY_DCIM}/Optic600")
                 put(MediaStore.Video.Media.IS_PENDING, 1)
             }
@@ -211,7 +215,7 @@ class MediaStoreRepository(private val context: Context) {
             )
             val values = ContentValues().apply {
                 put(MediaStore.Video.Media.DISPLAY_NAME, fileName)
-                put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
+                put(MediaStore.Video.Media.MIME_TYPE, mimeType)
                 @Suppress("DEPRECATION")
                 put(MediaStore.Video.Media.DATA, file.absolutePath)
             }

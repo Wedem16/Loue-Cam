@@ -3,6 +3,7 @@ package com.example.camera.viewmodel
 import android.app.Application
 import android.content.Context
 import android.graphics.SurfaceTexture
+import android.net.Uri
 import android.util.Size
 import android.view.Surface
 import androidx.lifecycle.AndroidViewModel
@@ -21,6 +22,7 @@ import com.example.camera.model.FocusReticleState
 import com.example.camera.model.GridOverlayType
 import com.example.camera.model.HighSpeedProfileConfig
 import com.example.camera.model.LensFacing
+import com.example.camera.model.MediaKind
 import com.example.camera.model.MoreSubMode
 import com.example.camera.model.ProControlsState
 import com.example.camera.model.ProFormatOption
@@ -31,7 +33,9 @@ import com.example.camera.model.VideoResolutionOption
 import com.example.camera.probe.CameraCapabilityProber
 import com.example.camera.sensor.SensorTelemetryManager
 import com.example.camera.storage.MediaStoreRepository
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -49,8 +53,11 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     private val _uiState = MutableStateFlow(CameraUiState())
     val uiState: StateFlow<CameraUiState> = _uiState.asStateFlow()
 
-    private val _previewAspectRatio = MutableStateFlow(4f / 3f)
+    private val _previewAspectRatio = MutableStateFlow(3f / 4f)
     val previewAspectRatio: StateFlow<Float> = _previewAspectRatio.asStateFlow()
+
+    private val _previewSize = MutableStateFlow(Size(1440, 1080))
+    val previewSize: StateFlow<Size> = _previewSize.asStateFlow()
 
     private var recordingTimerJob: Job? = null
     private var countdownJob: Job? = null
@@ -61,8 +68,15 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
     private val engineCallbacks = object : CameraEngineCallbacks {
         override fun onPreviewSizeChosen(size: Size, sensorOrientationDeg: Int, isFront: Boolean) {
-            val ratio = (size.width.toFloat() / size.height.coerceAtLeast(1).toFloat())
-            _previewAspectRatio.value = ratio.coerceIn(0.55f, 2.2f)
+            _previewSize.value = size
+            val isPortraitDisplay = currentDisplayRotation == Surface.ROTATION_0 ||
+                currentDisplayRotation == Surface.ROTATION_180
+            val sensorIsRotated = sensorOrientationDeg == 90 || sensorOrientationDeg == 270
+            val swapDimensions = isPortraitDisplay == sensorIsRotated
+            val displayW = if (swapDimensions) size.height else size.width
+            val displayH = if (swapDimensions) size.width else size.height
+            val ratio = displayW.toFloat() / displayH.coerceAtLeast(1).toFloat()
+            _previewAspectRatio.value = ratio.coerceIn(0.45f, 2.2f)
         }
 
         override fun onHistogramUpdated(bins: List<Float>) {
@@ -346,24 +360,24 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun toggleFilmLut() {
-        val next = !_uiState.value.isFilmLutEnabled
+        val nextStrip = !_uiState.value.showFilterStrip
         _uiState.update {
             it.copy(
-                isFilmLutEnabled = next,
-                activeFilter = if (next && it.activeFilter == CameraFilter.ORIGINAL) {
-                    CameraFilter.CINEMA
-                } else if (!next) {
-                    CameraFilter.ORIGINAL
-                } else {
-                    it.activeFilter
-                }
+                showFilterStrip = nextStrip,
+                isFilmLutEnabled = nextStrip || it.activeFilter != CameraFilter.ORIGINAL,
+                showQuickControlsDrawer = false,
+                showVideoSpecPicker = false
             )
         }
-        syncLiveEngineControls()
     }
 
     fun selectFilter(filter: CameraFilter) {
-        _uiState.update { it.copy(activeFilter = filter) }
+        _uiState.update {
+            it.copy(
+                activeFilter = filter,
+                isFilmLutEnabled = filter != CameraFilter.ORIGINAL
+            )
+        }
         syncLiveEngineControls()
     }
 
@@ -519,6 +533,18 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         updateSettings { it.copy(videoBitrate = bitrate) }
     }
 
+    fun setOisEnabled(enabled: Boolean) {
+        val cam = _uiState.value.activeCamera
+        if (enabled && cam?.hasOisHardwareReported == false) {
+            postTransientStatus("OIS hardware not reported on Camera ${cam.cameraId} — Gyro EIS active")
+        } else if (enabled) {
+            postTransientStatus("Hardware OIS enabled on Camera ${cam?.cameraId ?: "0"}")
+        } else {
+            postTransientStatus("Hardware OIS off")
+        }
+        updateSettings { it.copy(oisEnabled = enabled) }
+    }
+
     fun selectHighSpeedProfile(profile: HighSpeedProfileConfig) {
         _uiState.update { it.copy(selectedHighSpeedProfile = profile) }
         if (_uiState.value.activeMode == CameraMode.MORE &&
@@ -614,6 +640,69 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update { it.copy(showQuickPreviewSheet = visible) }
     }
 
+    fun openAiEditor(uri: Uri? = null) {
+        val state = _uiState.value
+        val resolvedUri = uri
+            ?: state.latestMedia?.takeUnless { it.isVideo }?.uri
+            ?: state.capturedHistory.firstOrNull { !it.isVideo }?.uri
+        _uiState.update {
+            it.copy(
+                showAiEditorSheet = true,
+                aiEditorTargetUri = resolvedUri,
+                showQuickPreviewSheet = false,
+                showQuickControlsDrawer = false,
+                showFilterStrip = false
+            )
+        }
+    }
+
+    fun closeAiEditor() {
+        _uiState.update { it.copy(showAiEditorSheet = false) }
+    }
+
+    fun saveAiEditedJpeg(
+        jpegBytes: ByteArray,
+        promptUsed: String,
+        onComplete: (Uri?) -> Unit = {}
+    ) {
+        viewModelScope.launch {
+            val location = if (_uiState.value.settings.locationTagEnabled && _uiState.value.hasLocationPermission) {
+                withContext(Dispatchers.IO) { storage.getLastKnownCoarseLocation() }
+            } else {
+                null
+            }
+            val saved = storage.saveJpegBytes(
+                bytes = jpegBytes,
+                prefix = "OPTIC600_AI",
+                location = location
+            )
+            if (saved != null) {
+                val (uri, fileName) = saved
+                val shortPrompt = promptUsed.trim().take(48)
+                val item = CapturedMediaItem(
+                    uri = uri,
+                    fileName = fileName,
+                    kind = MediaKind.AI_EDIT,
+                    timestampMs = System.currentTimeMillis(),
+                    metadataSummary = "Gemini AI Edit · \"$shortPrompt\"",
+                    isVideo = false
+                )
+                _uiState.update { state ->
+                    val updatedHistory = (listOf(item) + state.capturedHistory).take(24)
+                    state.copy(
+                        latestMedia = item,
+                        capturedHistory = updatedHistory
+                    )
+                }
+                postTransientStatus("Saved AI Edit: $fileName")
+                onComplete(uri)
+            } else {
+                postTransientStatus("Failed to save AI edited photo to MediaStore")
+                onComplete(null)
+            }
+        }
+    }
+
     fun setAboutDialogVisible(visible: Boolean) {
         _uiState.update { it.copy(showAboutDialog = visible) }
     }
@@ -676,6 +765,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             .putBoolean("lock_wb", s.lockWhiteBalance)
             .putBoolean("eff_format", s.efficientVideoFormat)
             .putBoolean("screen_off_rec", s.screenOffRecording)
+            .putBoolean("ois", s.oisEnabled)
             .putBoolean("eis", s.eisEnabled)
             .putBoolean("horizon_lock", s.horizonLockEnabled)
             .putInt("eis_margin", s.eisCropMarginPercent)
@@ -722,6 +812,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             lockWhiteBalance = prefs.getBoolean("lock_wb", false),
             efficientVideoFormat = prefs.getBoolean("eff_format", false),
             screenOffRecording = prefs.getBoolean("screen_off_rec", false),
+            oisEnabled = prefs.getBoolean("ois", false),
             eisEnabled = prefs.getBoolean("eis", true),
             horizonLockEnabled = prefs.getBoolean("horizon_lock", false),
             eisCropMarginPercent = prefs.getInt("eis_margin", 15),

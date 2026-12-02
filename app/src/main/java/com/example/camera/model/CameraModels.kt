@@ -77,7 +77,8 @@ enum class VideoFormatOption(
     val shortLabel: String,
     val description: String,
     val usesHevc: Boolean,
-    val isHdr10Bit: Boolean
+    val isHdr10Bit: Boolean,
+    val isWebm: Boolean = false
 ) {
     DOLBY_VISION_HDR(
         label = "Dolby Vision HDR",
@@ -93,12 +94,41 @@ enum class VideoFormatOption(
         usesHevc = true,
         isHdr10Bit = true
     ),
+    HDR10_STATIC(
+        label = "HDR10 (PQ 10-bit)",
+        shortLabel = "HDR10",
+        description = "10-bit SMPTE ST 2084 static HDR (HEVC)",
+        usesHevc = true,
+        isHdr10Bit = true
+    ),
     HLG10_HDR(
         label = "HLG10 HDR",
         shortLabel = "HLG10",
         description = "10-bit Hybrid Log-Gamma broadcast HDR (HEVC)",
         usesHevc = true,
         isHdr10Bit = true
+    ),
+    LOG_CINE_10BIT(
+        label = "LOG Cinema (10-bit)",
+        shortLabel = "LOG 10-bit",
+        description = "Flat wide-gamut 10-bit HEVC log curve for color grading",
+        usesHevc = true,
+        isHdr10Bit = true
+    ),
+    AV1_HDR(
+        label = "AV1 (10-bit High Efficiency)",
+        shortLabel = "AV1",
+        description = "Next-gen royalty-free AV1 codec (falls back to HEVC if unsupported)",
+        usesHevc = false,
+        isHdr10Bit = true
+    ),
+    VP9_WEBM(
+        label = "VP9 (WebM)",
+        shortLabel = "VP9 WebM",
+        description = "Open-standard WebM container with VP9 video",
+        usesHevc = false,
+        isHdr10Bit = false,
+        isWebm = true
     ),
     HEVC_STANDARD(
         label = "HEVC (H.265)",
@@ -107,10 +137,17 @@ enum class VideoFormatOption(
         usesHevc = true,
         isHdr10Bit = false
     ),
+    H264_HIGH(
+        label = "H.264 High Profile",
+        shortLabel = "AVC High",
+        description = "High-profile H.264 MP4 for desktop editing compatibility",
+        usesHevc = false,
+        isHdr10Bit = false
+    ),
     H264_AVC(
-        label = "H.264 (AVC)",
+        label = "H.264 (AVC Standard)",
         shortLabel = "H.264",
-        description = "Standard SDR compatibility across all players",
+        description = "Universal SDR compatibility across all players",
         usesHevc = false,
         isHdr10Bit = false
     )
@@ -118,19 +155,30 @@ enum class VideoFormatOption(
 
 enum class VideoBitrateOption(val label: String, val shortLabel: String, val bps: Int) {
     AUTO("Auto (Adaptive)", "Auto", 0),
+    MBPS_150("150 Mbps (Pro Master)", "150M", 150_000_000),
     MBPS_100("100 Mbps (Master)", "100M", 100_000_000),
     MBPS_60("60 Mbps (High)", "60M", 60_000_000),
     MBPS_35("35 Mbps (Balanced)", "35M", 35_000_000),
     MBPS_15("15 Mbps (Compact)", "15M", 15_000_000)
 }
 
-enum class CameraFilter(val label: String) {
-    ORIGINAL("Original"),
-    VIVID("Vivid"),
-    MONO("Mono"),
-    AMBER("Amber"),
-    CINEMA("Cinema"),
-    NOIR("Noir")
+enum class CameraFilter(val label: String, val swatchHex: Long) {
+    ORIGINAL("Original", 0xFFD9DCE0),
+    KODAK_PORTRA("Portra 400", 0xFFE8B48A),
+    FUJI_VELVIA("Velvia 50", 0xFF39A97E),
+    CINE_TEAL_ORANGE("Teal & Orange", 0xFF2EA8B8),
+    LEICA_MONOCHROM("Leica Mono", 0xFF9EA4AD),
+    KODAK_GOLD("Gold 200", 0xFFF2BC57),
+    CYBER_NEON("Cyberpunk", 0xFFD946EF),
+    BLEACH_BYPASS("Bleach", 0xFF7D8590),
+    VINTAGE_70S("70s Retro", 0xFFC88B52),
+    NORDIC_COOL("Nordic Cold", 0xFF6B9AC4),
+    AMBER("Honor Amber", 0xFFF7A900),
+    MOONLIGHT("Moonlight", 0xFF4F6DF5),
+    PASTEL_SOFT("Soft Pastel", 0xFFE5A4B4),
+    VIVID("Vivid", 0xFFFF6B4A),
+    CINEMA("Cinema", 0xFF5690A8),
+    NOIR("Noir", 0xFF454950)
 }
 
 enum class MeteringMode(val label: String) {
@@ -278,7 +326,8 @@ data class CameraSettingsState(
     val efficientVideoFormat: Boolean = false,
     val screenOffRecording: Boolean = false,
     val audioNoiseReduction: Boolean = true,
-    // Stabilization (EIS only — never OIS)
+    // Stabilization (Hardware OIS when supported + Gyroscope EIS + Horizon Lock)
+    val oisEnabled: Boolean = false,
     val eisEnabled: Boolean = true,
     val horizonLockEnabled: Boolean = false,
     val eisCropMarginPercent: Int = 15,
@@ -316,7 +365,8 @@ enum class MediaKind(val badge: String) {
     PANORAMA("PANORAMA"),
     VIDEO("VIDEO"),
     DOLBY_HDR_VIDEO("DOLBY HDR"),
-    SLOW_MO("SLOW-MO")
+    SLOW_MO("SLOW-MO"),
+    AI_EDIT("AI EDIT")
 }
 
 data class CapturedMediaItem(
@@ -355,6 +405,8 @@ data class CameraUiState(
     val showSettingsScreen: Boolean = false,
     val showDiagnosticsSheet: Boolean = false,
     val showQuickPreviewSheet: Boolean = false,
+    val showAiEditorSheet: Boolean = false,
+    val aiEditorTargetUri: Uri? = null,
     val showAboutDialog: Boolean = false,
     val showHistogram: Boolean = true,
     val flashMode: FlashMode = FlashMode.OFF,

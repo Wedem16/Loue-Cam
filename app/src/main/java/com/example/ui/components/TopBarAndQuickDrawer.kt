@@ -24,6 +24,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.CenterFocusWeak
 import androidx.compose.material.icons.outlined.EditNote
@@ -578,16 +579,17 @@ fun FilterStripBar(
                 .fillMaxWidth()
                 .padding(horizontal = 12.dp, vertical = 6.dp)
                 .clip(RoundedCornerShape(18.dp))
-                .background(Color(0xCC18181B))
+                .background(Color(0xD818181B))
+                .border(1.dp, Color.White.copy(alpha = 0.12f), RoundedCornerShape(18.dp))
                 .horizontalScroll(rememberScrollState())
                 .padding(horizontal = 10.dp, vertical = 8.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             CameraFilter.entries.forEach { filter ->
                 val selected = filter == activeFilter
-                Box(
+                Column(
                     modifier = Modifier
-                        .defaultMinSize(minWidth = 64.dp, minHeight = 48.dp)
+                        .defaultMinSize(minWidth = 72.dp, minHeight = 56.dp)
                         .clip(RoundedCornerShape(12.dp))
                         .background(if (selected) DeepAmberContainer else GraphiteSurface)
                         .border(
@@ -596,13 +598,28 @@ fun FilterStripBar(
                             RoundedCornerShape(12.dp)
                         )
                         .clickable { onSelectFilter(filter) }
-                        .padding(horizontal = 12.dp),
-                    contentAlignment = Alignment.Center
+                        .padding(horizontal = 10.dp, vertical = 6.dp)
+                        .testTag("filter_chip_${filter.name}"),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.Center
                 ) {
+                    Box(
+                        modifier = Modifier
+                            .size(16.dp)
+                            .clip(CircleShape)
+                            .background(Color(filter.swatchHex))
+                            .border(
+                                1.dp,
+                                if (selected) StudioAmber else Color.White.copy(alpha = 0.35f),
+                                CircleShape
+                            )
+                    )
+                    Spacer(modifier = Modifier.height(4.dp))
                     Text(
                         text = filter.label,
-                        style = MaterialTheme.typography.labelMedium,
-                        color = if (selected) StudioAmber else CrispOffWhite
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (selected) StudioAmber else CrispOffWhite,
+                        maxLines = 1
                     )
                 }
             }
@@ -617,6 +634,7 @@ fun VideoSpecificationsSheet(
     onSelectResFps: (VideoResolutionOption, VideoFpsOption) -> Unit,
     onSelectFormat: (VideoFormatOption) -> Unit,
     onSelectBitrate: (VideoBitrateOption) -> Unit,
+    onToggleOis: () -> Unit,
     onToggleEis: () -> Unit,
     onToggleHorizonLock: () -> Unit,
     onCropMarginChange: (Int) -> Unit,
@@ -633,13 +651,14 @@ fun VideoSpecificationsSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
                 .padding(horizontal = 20.dp)
                 .padding(bottom = 28.dp)
                 .testTag("video_spec_sheet"),
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
             Text(
-                text = "Video Specifications & Dolby HDR",
+                text = "Video Specifications & HDR Codecs",
                 style = MaterialTheme.typography.titleLarge,
                 color = CrispOffWhite
             )
@@ -682,7 +701,7 @@ fun VideoSpecificationsSheet(
                 }
             }
 
-            // Video Format (Dolby Vision HDR, HDR10+, HLG10, HEVC, H.264)
+            // Video Format (Dolby Vision HDR, HDR10+, HDR10, HLG10, LOG, AV1, VP9 WebM, HEVC, H.264)
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -690,7 +709,7 @@ fun VideoSpecificationsSheet(
             ) {
                 Text("Video Format & HDR", style = MaterialTheme.typography.labelMedium, color = MutedSlate)
                 Text(
-                    text = if (activeCam?.supportsTenBitHdrVideo == true) "10-bit HW Ready" else "HEVC Software/Std",
+                    text = if (activeCam?.supportsTenBitHdrVideo == true) "10-bit HW Ready" else "HEVC/MP4/WebM",
                     style = MaterialTheme.typography.labelSmall,
                     color = if (activeCam?.supportsTenBitHdrVideo == true) TelemetryEmerald else StudioAmber
                 )
@@ -703,9 +722,16 @@ fun VideoSpecificationsSheet(
             ) {
                 VideoFormatOption.entries.forEach { fmt ->
                     val selected = s.videoFormat == fmt
+                    val sub = when {
+                        fmt.isWebm -> "WebM VP9"
+                        fmt == VideoFormatOption.AV1_HDR -> "AV1"
+                        fmt.isHdr10Bit -> "10-bit HDR"
+                        fmt.usesHevc -> "H.265"
+                        else -> "AVC"
+                    }
                     SpecChip(
                         title = fmt.shortLabel,
-                        subtitle = if (fmt.isHdr10Bit) "10-bit HDR" else if (fmt.usesHevc) "H.265" else "AVC",
+                        subtitle = sub,
                         selected = selected,
                         testTag = "spec_fmt_${fmt.name}",
                         onClick = { onSelectFormat(fmt) }
@@ -713,7 +739,7 @@ fun VideoSpecificationsSheet(
                 }
             }
 
-            // Bitrate (Auto, 100M, 60M, 35M, 15M)
+            // Bitrate (Auto, 150M, 100M, 60M, 35M, 15M)
             Text("Video Bitrate", style = MaterialTheme.typography.labelMedium, color = MutedSlate)
             Row(
                 modifier = Modifier
@@ -733,7 +759,33 @@ fun VideoSpecificationsSheet(
                 }
             }
 
-            // Gyroscope EIS & Horizon Lock (Zero OIS promised)
+            // Optical Image Stabilization (OIS)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Optical IS (OIS)", style = MaterialTheme.typography.titleMedium, color = CrispOffWhite)
+                    Text(
+                        text = if (activeCam?.hasOisHardwareReported == true) {
+                            "Hardware OIS supported on this lens"
+                        } else {
+                            "Hardware OIS not reported — uses Gyro EIS"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (activeCam?.hasOisHardwareReported == true) TelemetryEmerald else MutedSlate
+                    )
+                }
+                Switch(
+                    checked = s.oisEnabled,
+                    onCheckedChange = { onToggleOis() },
+                    modifier = Modifier.testTag("video_spec_ois_switch"),
+                    colors = SwitchDefaults.colors(checkedThumbColor = CrispOffWhite, checkedTrackColor = StudioAmber)
+                )
+            }
+
+            // Gyroscope EIS & Horizon Lock
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -741,11 +793,12 @@ fun VideoSpecificationsSheet(
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text("Gyroscope EIS", style = MaterialTheme.typography.titleMedium, color = CrispOffWhite)
-                    Text("Gyro stabilization (No OIS)", style = MaterialTheme.typography.bodySmall, color = MutedSlate)
+                    Text("Electronic gyro stabilization", style = MaterialTheme.typography.bodySmall, color = MutedSlate)
                 }
                 Switch(
                     checked = s.eisEnabled,
                     onCheckedChange = { onToggleEis() },
+                    modifier = Modifier.testTag("video_spec_eis_switch"),
                     colors = SwitchDefaults.colors(checkedThumbColor = CrispOffWhite, checkedTrackColor = StudioAmber)
                 )
             }

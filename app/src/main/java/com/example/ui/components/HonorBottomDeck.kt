@@ -21,6 +21,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.FaceRetouchingNatural
 import androidx.compose.material.icons.outlined.KeyboardArrowUp
 import androidx.compose.material.icons.outlined.Movie
@@ -72,6 +73,7 @@ fun ViewfinderZoomAndSideTools(
     onZoomChange: (Float) -> Unit,
     onToggleAiEnhance: () -> Unit,
     onToggleFilmLut: () -> Unit,
+    onOpenAiEditor: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val activeCam = uiState.activeCamera
@@ -137,7 +139,7 @@ fun ViewfinderZoomAndSideTools(
                 }
         }
 
-        // Right-edge floating AI Enhance & Film LUT buttons (Screenshot 7)
+        // Right-edge floating AI Studio, AI Enhance & Film LUT buttons (Screenshot 7)
         if (uiState.activeMode == CameraMode.PHOTO || uiState.activeMode == CameraMode.PORTRAIT) {
             Column(
                 modifier = Modifier.align(Alignment.BottomEnd),
@@ -146,7 +148,25 @@ fun ViewfinderZoomAndSideTools(
             ) {
                 Box(
                     modifier = Modifier
-                        .size(44.dp)
+                        .size(48.dp)
+                        .clip(CircleShape)
+                        .background(Color(0x99303034))
+                        .border(1.dp, StudioAmber.copy(alpha = 0.55f), CircleShape)
+                        .clickable(onClick = onOpenAiEditor)
+                        .testTag("vf_ai_studio_button"),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.AutoAwesome,
+                        contentDescription = "AI Photo Editor",
+                        tint = StudioAmber,
+                        modifier = Modifier.size(22.dp)
+                    )
+                }
+
+                Box(
+                    modifier = Modifier
+                        .size(48.dp)
                         .clip(CircleShape)
                         .background(Color(0x99303034))
                         .clickable(onClick = onToggleAiEnhance)
@@ -163,7 +183,7 @@ fun ViewfinderZoomAndSideTools(
 
                 Box(
                     modifier = Modifier
-                        .size(44.dp)
+                        .size(48.dp)
                         .clip(CircleShape)
                         .background(Color(0x99303034))
                         .clickable(onClick = onToggleFilmLut)

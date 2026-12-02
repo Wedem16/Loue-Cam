@@ -19,8 +19,10 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.KeyboardArrowLeft
 import androidx.compose.material.icons.automirrored.outlined.KeyboardArrowRight
@@ -115,6 +117,7 @@ fun SettingsScreen(
     onSetVideoResFps: (VideoResolutionOption, VideoFpsOption) -> Unit,
     onSetVideoFormat: (VideoFormatOption) -> Unit,
     onSetVideoBitrate: (VideoBitrateOption) -> Unit,
+    onToggleOis: (Boolean) -> Unit,
     onRequestLocationTag: () -> Unit,
     onOpenDiagnostics: () -> Unit,
     onRestoreDefaults: () -> Unit,
@@ -307,10 +310,15 @@ fun SettingsScreen(
                     CardDivider()
                     SettingsNavRow(
                         icon = Icons.Outlined.Straighten,
-                        title = "Stabilization (Gyro EIS)",
-                        trailingValue = if (s.eisEnabled) {
-                            if (s.horizonLockEnabled) "EIS + Horizon" else "EIS ${s.eisCropMarginPercent}%"
-                        } else "Off",
+                        title = "Stabilization (OIS & EIS)",
+                        trailingValue = when {
+                            s.oisEnabled && s.eisEnabled && s.horizonLockEnabled -> "OIS+EIS+Lock"
+                            s.oisEnabled && s.eisEnabled -> "OIS + EIS"
+                            s.oisEnabled -> "OIS"
+                            s.eisEnabled && s.horizonLockEnabled -> "EIS + Horizon"
+                            s.eisEnabled -> "EIS ${s.eisCropMarginPercent}%"
+                            else -> "Off"
+                        },
                         testTag = "setting_video_eis",
                         onClick = { activePicker = SettingsPickerDialog.VIDEO_EIS }
                     )
@@ -514,6 +522,7 @@ fun SettingsScreen(
             onSelectResFps = onSetVideoResFps,
             onSelectFormat = onSetVideoFormat,
             onSelectBitrate = onSetVideoBitrate,
+            onToggleOis = { onToggleOis(!s.oisEnabled) },
             onToggleEis = { onUpdateSettings { it.copy(eisEnabled = !it.eisEnabled) } },
             onToggleHorizonLock = {
                 onUpdateSettings {
@@ -638,9 +647,12 @@ fun SettingsScreen(
 
     if (activePicker == SettingsPickerDialog.VIDEO_EIS) {
         EisStabilizationSheet(
+            oisEnabled = s.oisEnabled,
+            hasOisHardware = uiState.activeCamera?.hasOisHardwareReported == true,
             eisEnabled = s.eisEnabled,
             horizonLock = s.horizonLockEnabled,
             cropMargin = s.eisCropMarginPercent,
+            onToggleOis = { onToggleOis(!s.oisEnabled) },
             onToggleEis = { onUpdateSettings { it.copy(eisEnabled = !it.eisEnabled) } },
             onToggleHorizon = {
                 onUpdateSettings {
@@ -664,8 +676,9 @@ fun SettingsScreen(
                 Text(
                     "Calibrated for Honor 600 (200MP 1/1.4\" f/1.9 23mm rear / 12.5MP f/2.0 21mm front) on Android 17 (API 37).\n\n" +
                         "Engine: Camera2 Level 3 + CameraX ready\n" +
-                        "Stabilization: Gyroscope EIS & Horizon Lock (No OIS promised)\n" +
-                        "Video: 4K@60/30fps, Dolby Vision HDR, HDR10+, HLG10, HEVC, H.264, 15–100 Mbps bitrate."
+                        "Stabilization: Hardware OIS (when supported) + Gyroscope EIS & Horizon Lock\n" +
+                        "Color & AI: 16 Live ColorMatrix LUTs + Gemini AI Photo Studio\n" +
+                        "Video: 4K@60/30fps, Dolby Vision HDR, HDR10+, HDR10, HLG10, LOG 10-bit, AV1, VP9 WebM, HEVC, H.264 (15–150 Mbps)."
                 )
             },
             confirmButton = {
@@ -869,6 +882,7 @@ private fun SingleSelectSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
                 .padding(horizontal = 20.dp)
                 .padding(bottom = 28.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
@@ -948,9 +962,12 @@ private fun StatusBarCustomizeSheet(
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun EisStabilizationSheet(
+    oisEnabled: Boolean,
+    hasOisHardware: Boolean,
     eisEnabled: Boolean,
     horizonLock: Boolean,
     cropMargin: Int,
+    onToggleOis: () -> Unit,
     onToggleEis: () -> Unit,
     onToggleHorizon: () -> Unit,
     onMarginChange: (Int) -> Unit,
@@ -964,16 +981,36 @@ private fun EisStabilizationSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
                 .padding(horizontal = 20.dp)
                 .padding(bottom = 28.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            Text("Gyroscope EIS & Horizon Lock", style = MaterialTheme.typography.titleLarge, color = CrispOffWhite)
+            Text("Stabilization (OIS & Gyro EIS)", style = MaterialTheme.typography.titleLarge, color = CrispOffWhite)
             Text(
-                "Uses device gyroscope and rotation vector only (No OIS hardware promised).",
+                text = if (hasOisHardware) {
+                    "Optical lens stabilization (OIS) + Gyroscope EIS & Horizon Lock supported."
+                } else {
+                    "Camera probe reports no OIS hardware on this sensor — Gyroscope EIS & Horizon Lock handle stabilization."
+                },
                 style = MaterialTheme.typography.bodySmall,
-                color = StudioAmber
+                color = if (hasOisHardware) TelemetryEmerald else StudioAmber
             )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Optical IS (OIS)", style = MaterialTheme.typography.titleMedium)
+                    Text(
+                        text = if (hasOisHardware) "Hardware lens actuator active" else "Software fallback to Gyro EIS",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MutedSlate
+                    )
+                }
+                HonorAmberSwitch(checked = oisEnabled, onCheckedChange = { onToggleOis() })
+            }
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,

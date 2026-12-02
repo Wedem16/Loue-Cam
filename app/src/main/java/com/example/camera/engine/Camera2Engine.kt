@@ -18,10 +18,12 @@ import android.hardware.camera2.params.DynamicRangeProfiles
 import android.hardware.camera2.params.MeteringRectangle
 import android.hardware.camera2.params.OutputConfiguration
 import android.hardware.camera2.params.SessionConfiguration
+import android.hardware.camera2.params.TonemapCurve
 import android.media.Image
 import android.media.ImageReader
 import android.media.MediaActionSound
 import android.media.MediaCodecInfo
+import android.media.MediaCodecList
 import android.media.MediaRecorder
 import android.os.Build
 import android.os.Handler
@@ -54,6 +56,7 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executor
 import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
 
 interface CameraEngineCallbacks {
@@ -78,11 +81,15 @@ class Camera2Engine(
     private val openCloseLock = Semaphore(1)
     private val actionSound = MediaActionSound()
 
+    @Volatile private var cameraGeneration: Long = 0L
+    @Volatile private var isOpeningCamera: Boolean = false
+    @Volatile private var openingCameraId: String? = null
+
     private var backgroundThread: HandlerThread? = null
     private var backgroundHandler: Handler? = null
 
-    private var cameraDevice: CameraDevice? = null
-    private var captureSession: CameraCaptureSession? = null
+    @Volatile private var cameraDevice: CameraDevice? = null
+    @Volatile private var captureSession: CameraCaptureSession? = null
     private var previewBuilder: CaptureRequest.Builder? = null
 
     private var surfaceTexture: SurfaceTexture? = null
@@ -147,10 +154,11 @@ class Camera2Engine(
     fun attachSurfaceTexture(texture: SurfaceTexture, rotation: Int) {
         surfaceTexture = texture
         displayRotation = rotation
-        if (currentCameraInfo != null && cameraDevice == null) {
+        val info = currentCameraInfo
+        if (info != null && cameraDevice == null && !isOpeningCamera) {
             openCameraInternal()
         } else if (cameraDevice != null && captureSession == null) {
-            createCaptureSession()
+            createCaptureSession(cameraGeneration)
         }
     }
 
@@ -204,12 +212,16 @@ class Camera2Engine(
 
         if (surfaceTexture == null) return
 
-        if (needsReopen || cameraDevice == null) {
+        if (needsReopen) {
             closeCamera()
             openCameraInternal()
-        } else if (needsNewSession) {
+        } else if (cameraDevice == null) {
+            if (!isOpeningCamera || openingCameraId != cameraInfo.cameraId) {
+                openCameraInternal()
+            }
+        } else if (needsNewSession || captureSession == null) {
             closeSessionAndReaders()
-            createCaptureSession()
+            createCaptureSession(cameraGeneration)
         } else {
             updateRepeatingPreviewParams()
         }
@@ -234,66 +246,143 @@ class Camera2Engine(
         updateRepeatingPreviewParams()
     }
 
+    private fun releaseOpenLockIfPending(flag: AtomicBoolean) {
+        if (flag.compareAndSet(true, false)) {
+            openCloseLock.release()
+        }
+    }
+
     @SuppressLint("MissingPermission")
     private fun openCameraInternal() {
         val info = currentCameraInfo ?: return
+        if (surfaceTexture == null) return
+        if (isOpeningCamera && openingCameraId == info.cameraId) return
+
         startBackgroundThread()
         val handler = backgroundHandler ?: return
 
+        var acquired = false
+        val callbackHoldsLock = AtomicBoolean(false)
         try {
-            if (!openCloseLock.tryAcquire(1500, TimeUnit.MILLISECONDS)) {
+            acquired = openCloseLock.tryAcquire(2000, TimeUnit.MILLISECONDS)
+            if (!acquired) {
                 callbacks.onError("Camera lock timeout during open")
                 return
             }
+            if (surfaceTexture == null) {
+                return
+            }
+            if (cameraDevice != null && currentCameraInfo?.cameraId == info.cameraId) {
+                return
+            }
+
+            val myGen = ++cameraGeneration
+            isOpeningCamera = true
+            openingCameraId = info.cameraId
             currentCharacteristics = cameraManager.getCameraCharacteristics(info.cameraId)
+            callbackHoldsLock.set(true)
+            acquired = false // ownership transferred to StateCallback
+
             cameraManager.openCamera(
                 info.cameraId,
                 object : CameraDevice.StateCallback() {
                     override fun onOpened(device: CameraDevice) {
-                        openCloseLock.release()
-                        cameraDevice = device
-                        createCaptureSession()
+                        isOpeningCamera = false
+                        openingCameraId = null
+                        try {
+                            if (myGen != cameraGeneration || surfaceTexture == null || backgroundHandler == null) {
+                                try {
+                                    device.close()
+                                } catch (_: Exception) {
+                                }
+                                return
+                            }
+                            cameraDevice = device
+                            createCaptureSession(myGen)
+                        } finally {
+                            releaseOpenLockIfPending(callbackHoldsLock)
+                        }
                     }
 
                     override fun onDisconnected(device: CameraDevice) {
-                        openCloseLock.release()
-                        device.close()
-                        cameraDevice = null
+                        isOpeningCamera = false
+                        openingCameraId = null
+                        if (cameraDevice === device) {
+                            cameraDevice = null
+                        }
+                        try {
+                            device.close()
+                        } catch (_: Exception) {
+                        }
+                        releaseOpenLockIfPending(callbackHoldsLock)
                     }
 
                     override fun onError(device: CameraDevice, error: Int) {
-                        openCloseLock.release()
-                        device.close()
-                        cameraDevice = null
+                        isOpeningCamera = false
+                        openingCameraId = null
+                        if (cameraDevice === device) {
+                            cameraDevice = null
+                        }
+                        try {
+                            device.close()
+                        } catch (_: Exception) {
+                        }
+                        releaseOpenLockIfPending(callbackHoldsLock)
                         callbacks.onError("Camera2 device error ($error)")
+                    }
+
+                    override fun onClosed(device: CameraDevice) {
+                        if (cameraDevice === device) {
+                            cameraDevice = null
+                        }
+                        releaseOpenLockIfPending(callbackHoldsLock)
                     }
                 },
                 handler
             )
         } catch (_: SecurityException) {
-            openCloseLock.release()
+            isOpeningCamera = false
+            openingCameraId = null
+            releaseOpenLockIfPending(callbackHoldsLock)
             callbacks.onError("Camera permission missing")
         } catch (e: CameraAccessException) {
-            openCloseLock.release()
+            isOpeningCamera = false
+            openingCameraId = null
+            releaseOpenLockIfPending(callbackHoldsLock)
             callbacks.onError("Unable to access camera ${info.cameraId}: ${e.reason}")
         } catch (e: Exception) {
-            openCloseLock.release()
+            isOpeningCamera = false
+            openingCameraId = null
+            releaseOpenLockIfPending(callbackHoldsLock)
             callbacks.onError("Failed to open camera: ${e.message}")
+        } finally {
+            if (acquired) {
+                openCloseLock.release()
+            }
         }
     }
 
     fun closeCamera() {
+        cameraGeneration++
+        isOpeningCamera = false
+        openingCameraId = null
+        var acquired = false
         try {
-            openCloseLock.acquire()
+            acquired = openCloseLock.tryAcquire(2500, TimeUnit.MILLISECONDS)
             if (isRecordingVideo) {
                 stopVideoRecordingInternal(discard = true)
             }
             closeSessionAndReaders()
-            cameraDevice?.close()
+            try {
+                cameraDevice?.close()
+            } catch (_: Exception) {
+            }
             cameraDevice = null
         } catch (_: InterruptedException) {
         } finally {
-            openCloseLock.release()
+            if (acquired) {
+                openCloseLock.release()
+            }
         }
     }
 
@@ -337,7 +426,8 @@ class Camera2Engine(
                     currentSubMode == MoreSubMode.MULTI_VIDEO))
     }
 
-    private fun createCaptureSession() {
+    private fun createCaptureSession(expectedGeneration: Long = cameraGeneration) {
+        if (expectedGeneration != cameraGeneration) return
         val device = cameraDevice ?: return
         val info = currentCameraInfo ?: return
         val texture = surfaceTexture ?: return
@@ -360,7 +450,7 @@ class Camera2Engine(
         )
 
         if (isSlowMo) {
-            createHighSpeedPreviewSession(device, pSurface, activeHighSpeedProfile!!, handler)
+            createHighSpeedPreviewSession(device, pSurface, activeHighSpeedProfile!!, handler, expectedGeneration)
             return
         }
 
@@ -421,33 +511,50 @@ class Camera2Engine(
             outputs.add(yuvReader.surface)
         }
 
-        val template = if (isVideo) CameraDevice.TEMPLATE_RECORD else CameraDevice.TEMPLATE_PREVIEW
-        val builder = device.createCaptureRequest(template).apply {
-            addTarget(pSurface)
-            lumaReader?.surface?.let { addTarget(it) }
+        if (expectedGeneration != cameraGeneration || cameraDevice !== device) {
+            closeSessionAndReaders()
+            return
         }
-        previewBuilder = builder
-        applyCommonRequestSettings(builder, info, isVideo)
 
         val sessionCallback = object : CameraCaptureSession.StateCallback() {
             override fun onConfigured(session: CameraCaptureSession) {
-                if (cameraDevice == null) return
+                if (expectedGeneration != cameraGeneration || cameraDevice !== device) {
+                    try {
+                        session.close()
+                    } catch (_: Exception) {
+                    }
+                    return
+                }
                 captureSession = session
                 try {
-                    session.setRepeatingRequest(builder.build(), null, handler)
+                    val req = previewBuilder?.build() ?: return
+                    session.setRepeatingRequest(req, null, handler)
+                } catch (_: IllegalStateException) {
                 } catch (e: Exception) {
-                    callbacks.onError("Preview start failed: ${e.message}")
+                    if (expectedGeneration == cameraGeneration) {
+                        callbacks.onError("Preview start failed: ${e.message}")
+                    }
                 }
             }
 
             override fun onConfigureFailed(session: CameraCaptureSession) {
-                callbacks.onError("Camera2 session configuration failed")
+                if (expectedGeneration == cameraGeneration) {
+                    callbacks.onError("Camera2 session configuration failed")
+                }
             }
         }
 
         val dynamicProfile = resolveDynamicRangeProfile(info, isVideo)
 
         try {
+            val template = if (isVideo) CameraDevice.TEMPLATE_RECORD else CameraDevice.TEMPLATE_PREVIEW
+            val builder = device.createCaptureRequest(template).apply {
+                addTarget(pSurface)
+                lumaReader?.surface?.let { addTarget(it) }
+            }
+            previewBuilder = builder
+            applyCommonRequestSettings(builder, info, isVideo)
+
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 val configs = outputs.map { surface ->
                     OutputConfiguration(surface).apply {
@@ -469,8 +576,13 @@ class Camera2Engine(
                 @Suppress("DEPRECATION")
                 device.createCaptureSession(outputs, sessionCallback, handler)
             }
+        } catch (_: IllegalStateException) {
+            closeSessionAndReaders()
         } catch (e: Exception) {
-            callbacks.onError("Session error: ${e.message}")
+            closeSessionAndReaders()
+            if (expectedGeneration == cameraGeneration) {
+                callbacks.onError("Session error: ${e.message}")
+            }
         }
     }
 
@@ -494,10 +606,21 @@ class Camera2Engine(
                     DynamicRangeProfiles.HLG10
                 ).firstOrNull { supported.contains(it) }
             }
-            VideoFormatOption.HLG10_HDR -> {
+            VideoFormatOption.HDR10_STATIC -> {
+                listOf(
+                    DynamicRangeProfiles.HDR10,
+                    DynamicRangeProfiles.HLG10
+                ).firstOrNull { supported.contains(it) }
+            }
+            VideoFormatOption.HLG10_HDR,
+            VideoFormatOption.LOG_CINE_10BIT,
+            VideoFormatOption.AV1_HDR -> {
                 if (supported.contains(DynamicRangeProfiles.HLG10)) DynamicRangeProfiles.HLG10 else null
             }
-            VideoFormatOption.HEVC_STANDARD, VideoFormatOption.H264_AVC -> null
+            VideoFormatOption.VP9_WEBM,
+            VideoFormatOption.HEVC_STANDARD,
+            VideoFormatOption.H264_HIGH,
+            VideoFormatOption.H264_AVC -> null
         }
     }
 
@@ -505,8 +628,10 @@ class Camera2Engine(
         device: CameraDevice,
         pSurface: Surface,
         hsProfile: HighSpeedProfileConfig,
-        handler: Handler
+        handler: Handler,
+        expectedGeneration: Long = cameraGeneration
     ) {
+        if (expectedGeneration != cameraGeneration || cameraDevice !== device) return
         isSlowMoSession = true
         val target = storage.createVideoOutputTarget(prefix = "OPTIC600_SLOMO")
         if (target == null) {
@@ -531,7 +656,13 @@ class Camera2Engine(
                 listOf(pSurface, recorderSurface),
                 object : CameraCaptureSession.StateCallback() {
                     override fun onConfigured(session: CameraCaptureSession) {
-                        if (cameraDevice == null) return
+                        if (expectedGeneration != cameraGeneration || cameraDevice !== device) {
+                            try {
+                                session.close()
+                            } catch (_: Exception) {
+                            }
+                            return
+                        }
                         captureSession = session
                         val hsSession = session as? CameraConstrainedHighSpeedCaptureSession ?: return
                         try {
@@ -544,19 +675,27 @@ class Camera2Engine(
                             previewBuilder = builder
                             val requests = hsSession.createHighSpeedRequestList(builder.build())
                             hsSession.setRepeatingBurst(requests, null, handler)
+                        } catch (_: IllegalStateException) {
                         } catch (e: Exception) {
-                            callbacks.onError("High-speed preview failed: ${e.message}")
+                            if (expectedGeneration == cameraGeneration) {
+                                callbacks.onError("High-speed preview failed: ${e.message}")
+                            }
                         }
                     }
 
                     override fun onConfigureFailed(session: CameraCaptureSession) {
-                        callbacks.onError("Constrained high-speed session failed")
+                        if (expectedGeneration == cameraGeneration) {
+                            callbacks.onError("Constrained high-speed session failed")
+                        }
                     }
                 },
                 handler
             )
+        } catch (_: IllegalStateException) {
         } catch (e: Exception) {
-            callbacks.onError("Slow-motion init error: ${e.message}")
+            if (expectedGeneration == cameraGeneration) {
+                callbacks.onError("Slow-motion init error: ${e.message}")
+            }
         }
     }
 
@@ -601,10 +740,15 @@ class Camera2Engine(
         info: CameraDeviceInfo,
         isVideo: Boolean
     ) {
-        // Explicit Gyroscope EIS only — never promise/enable OIS
+        // Optical Image Stabilization (real hardware OIS when supported & enabled) + EIS
+        val canUseOis = settingsState.oisEnabled && info.hasOisHardwareReported
         builder.set(
             CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
-            CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_OFF
+            if (canUseOis) {
+                CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON
+            } else {
+                CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_OFF
+            }
         )
         builder.set(
             CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
@@ -618,6 +762,23 @@ class Camera2Engine(
         if (isVideo && !isSlowMoSession) {
             builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, resolveTargetVideoFpsRange(info))
             builder.set(CaptureRequest.CONTROL_AWB_LOCK, settingsState.lockWhiteBalance)
+            if (settingsState.videoFormat == VideoFormatOption.LOG_CINE_10BIT) {
+                val modes = currentCharacteristics?.get(CameraCharacteristics.TONEMAP_AVAILABLE_TONE_MAP_MODES)
+                if (modes?.contains(CaptureRequest.TONEMAP_MODE_CONTRAST_CURVE) == true) {
+                    val flatLogCurve = floatArrayOf(
+                        0.0f, 0.04f,
+                        0.25f, 0.36f,
+                        0.50f, 0.56f,
+                        0.75f, 0.78f,
+                        1.0f, 0.96f
+                    )
+                    builder.set(CaptureRequest.TONEMAP_MODE, CaptureRequest.TONEMAP_MODE_CONTRAST_CURVE)
+                    builder.set(
+                        CaptureRequest.TONEMAP_CURVE,
+                        TonemapCurve(flatLogCurve, flatLogCurve, flatLogCurve)
+                    )
+                }
+            }
         } else {
             builder.set(CaptureRequest.CONTROL_AWB_LOCK, false)
         }
@@ -1039,11 +1200,20 @@ class Camera2Engine(
         val prefix = when {
             isTimeLapse -> "OPTIC600_TL"
             settingsState.videoFormat == VideoFormatOption.DOLBY_VISION_HDR -> "OPTIC600_DOLBY_HDR"
+            settingsState.videoFormat == VideoFormatOption.LOG_CINE_10BIT -> "OPTIC600_LOG"
+            settingsState.videoFormat == VideoFormatOption.AV1_HDR -> "OPTIC600_AV1"
+            settingsState.videoFormat == VideoFormatOption.VP9_WEBM -> "OPTIC600_VP9"
             settingsState.videoFormat.isHdr10Bit -> "OPTIC600_HDR10"
             else -> "OPTIC600_VID"
         }
 
-        val target = storage.createVideoOutputTarget(prefix = prefix)
+        val useWebm = settingsState.videoFormat == VideoFormatOption.VP9_WEBM &&
+            hasVideoEncoder("video/x-vnd.on2.vp9")
+        val target = storage.createVideoOutputTarget(
+            prefix = prefix,
+            mimeType = if (useWebm) "video/webm" else "video/mp4",
+            extension = if (useWebm) "webm" else "mp4"
+        )
         if (target == null) {
             callbacks.onError("Cannot create MediaStore video output")
             return
@@ -1073,8 +1243,16 @@ class Camera2Engine(
             }
             previewBuilder = builder
 
+            val expectedGen = cameraGeneration
             val sessionCallback = object : CameraCaptureSession.StateCallback() {
                 override fun onConfigured(session: CameraCaptureSession) {
+                    if (expectedGen != cameraGeneration || cameraDevice !== device) {
+                        try {
+                            session.close()
+                        } catch (_: Exception) {
+                        }
+                        return
+                    }
                     captureSession = session
                     try {
                         session.setRepeatingRequest(builder.build(), null, handler)
@@ -1088,7 +1266,9 @@ class Camera2Engine(
                 }
 
                 override fun onConfigureFailed(session: CameraCaptureSession) {
-                    callbacks.onError("Video session configuration failed")
+                    if (expectedGen == cameraGeneration) {
+                        callbacks.onError("Video session configuration failed")
+                    }
                     stopVideoRecordingInternal(discard = true)
                 }
             }
@@ -1170,7 +1350,17 @@ class Camera2Engine(
 
         if (!discard && cameraDevice != null && surfaceTexture != null) {
             closeSessionAndReaders()
-            createCaptureSession()
+            createCaptureSession(cameraGeneration)
+        }
+    }
+
+    private fun hasVideoEncoder(mimeType: String): Boolean {
+        return try {
+            MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.any { codec ->
+                codec.isEncoder && codec.supportedTypes.any { it.equals(mimeType, ignoreCase = true) }
+            }
+        } catch (_: Exception) {
+            false
         }
     }
 
@@ -1188,7 +1378,14 @@ class Camera2Engine(
             MediaRecorder()
         }
         val info = currentCameraInfo
-        val useHevc = settingsState.videoFormat.usesHevc || settingsState.efficientVideoFormat
+        val fmt = settingsState.videoFormat
+        val supportsVp9 = fmt == VideoFormatOption.VP9_WEBM && hasVideoEncoder("video/x-vnd.on2.vp9")
+        val supportsAv1 = fmt == VideoFormatOption.AV1_HDR &&
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE &&
+            hasVideoEncoder("video/av01")
+        val useHevc = (!supportsVp9 && !supportsAv1) &&
+            (fmt.usesHevc || settingsState.efficientVideoFormat ||
+                fmt == VideoFormatOption.AV1_HDR || fmt == VideoFormatOption.VP9_WEBM)
 
         return recorder.apply {
             if (includeAudio) {
@@ -1198,27 +1395,49 @@ class Camera2Engine(
                 }
             }
             setVideoSource(MediaRecorder.VideoSource.SURFACE)
-            setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
+            setOutputFormat(
+                if (supportsVp9) MediaRecorder.OutputFormat.WEBM else MediaRecorder.OutputFormat.MPEG_4
+            )
             setOutputFile(target.fileDescriptor.fileDescriptor)
             setVideoEncoder(
-                if (useHevc) MediaRecorder.VideoEncoder.HEVC else MediaRecorder.VideoEncoder.H264
+                when {
+                    supportsVp9 -> MediaRecorder.VideoEncoder.VP9
+                    supportsAv1 && Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE ->
+                        MediaRecorder.VideoEncoder.AV1
+                    useHevc -> MediaRecorder.VideoEncoder.HEVC
+                    else -> MediaRecorder.VideoEncoder.H264
+                }
             )
-            if (useHevc && settingsState.videoFormat.isHdr10Bit && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            if (useHevc && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 try {
-                    val profile = when (settingsState.videoFormat) {
+                    val profile = when (fmt) {
                         VideoFormatOption.HDR10_PLUS -> MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10HDR10Plus
+                        VideoFormatOption.HDR10_STATIC -> MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10HDR10
                         VideoFormatOption.DOLBY_VISION_HDR,
-                        VideoFormatOption.HLG10_HDR -> MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10
+                        VideoFormatOption.HLG10_HDR,
+                        VideoFormatOption.LOG_CINE_10BIT -> MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10
                         else -> MediaCodecInfo.CodecProfileLevel.HEVCProfileMain
                     }
                     setVideoEncodingProfileLevel(profile, MediaCodecInfo.CodecProfileLevel.HEVCMainTierLevel51)
+                } catch (_: Exception) {
+                }
+            } else if (!supportsVp9 && !supportsAv1 && !useHevc && fmt == VideoFormatOption.H264_HIGH &&
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+            ) {
+                try {
+                    setVideoEncodingProfileLevel(
+                        MediaCodecInfo.CodecProfileLevel.AVCProfileHigh,
+                        MediaCodecInfo.CodecProfileLevel.AVCLevel51
+                    )
                 } catch (_: Exception) {
                 }
             }
 
             if (includeAudio) {
                 try {
-                    setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
+                    setAudioEncoder(
+                        if (supportsVp9) MediaRecorder.AudioEncoder.VORBIS else MediaRecorder.AudioEncoder.AAC
+                    )
                     setAudioEncodingBitRate(192_000)
                     setAudioSamplingRate(48_000)
                 } catch (_: Exception) {

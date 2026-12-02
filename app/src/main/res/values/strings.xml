@@ -19,4 +19,8 @@
     <string name="cd_pro_drawer">Toggle manual Pro controls drawer</string>
     <string name="cd_video_settings">Open video and stabilization settings</string>
     <string name="stabilization_disclaimer">Gyroscope EIS only (No OIS hardware promised)</string>
+    <string name="cd_ai_photo_editor">Open Gemini AI photo editor</string>
+    <string name="ai_editor_title">AI Photo Studio</string>
+    <string name="ai_editor_subtitle">Describe any edit you want applied to your photo</string>
+    <string name="ai_editor_prompt_hint">e.g. Make the sky golden hour sunset, add cinematic bokeh...</string>
 </resources>

@@ -56,21 +56,138 @@ object ImageProcessingPipeline {
     fun colorMatrixForFilter(filter: CameraFilter): ColorMatrix {
         return when (filter) {
             CameraFilter.ORIGINAL -> ColorMatrix()
-            CameraFilter.VIVID -> ColorMatrix().apply { setSaturation(1.38f) }
-            CameraFilter.MONO -> ColorMatrix().apply { setSaturation(0f) }
-            CameraFilter.AMBER -> ColorMatrix(
+            CameraFilter.KODAK_PORTRA -> ColorMatrix(
                 floatArrayOf(
-                    1.15f, 0.05f, 0f, 0f, 10f,
-                    0f, 1.03f, 0f, 0f, 4f,
-                    0f, 0f, 0.82f, 0f, 0f,
+                    1.08f, 0.04f, -0.02f, 0f, 8f,
+                    0.02f, 1.04f, 0.01f, 0f, 4f,
+                    -0.02f, 0.04f, 0.94f, 0f, 6f,
                     0f, 0f, 0f, 1f, 0f
                 )
             )
+            CameraFilter.FUJI_VELVIA -> ColorMatrix().apply {
+                setSaturation(1.42f)
+                postConcat(
+                    ColorMatrix(
+                        floatArrayOf(
+                            1.10f, 0f, 0f, 0f, -8f,
+                            0f, 1.12f, 0f, 0f, -6f,
+                            0f, 0.03f, 1.16f, 0f, -6f,
+                            0f, 0f, 0f, 1f, 0f
+                        )
+                    )
+                )
+            }
+            CameraFilter.CINE_TEAL_ORANGE -> ColorMatrix(
+                floatArrayOf(
+                    1.18f, -0.04f, -0.08f, 0f, 6f,
+                    0.02f, 1.02f, 0.04f, 0f, -2f,
+                    -0.08f, 0.14f, 1.18f, 0f, 10f,
+                    0f, 0f, 0f, 1f, 0f
+                )
+            )
+            CameraFilter.LEICA_MONOCHROM -> ColorMatrix().apply {
+                setSaturation(0f)
+                postConcat(
+                    ColorMatrix(
+                        floatArrayOf(
+                            1.22f, 0f, 0f, 0f, -18f,
+                            0f, 1.22f, 0f, 0f, -18f,
+                            0f, 0f, 1.22f, 0f, -18f,
+                            0f, 0f, 0f, 1f, 0f
+                        )
+                    )
+                )
+            }
+            CameraFilter.KODAK_GOLD -> ColorMatrix(
+                floatArrayOf(
+                    1.18f, 0.08f, -0.04f, 0f, 10f,
+                    0.02f, 1.08f, -0.02f, 0f, 6f,
+                    -0.04f, 0f, 0.84f, 0f, -4f,
+                    0f, 0f, 0f, 1f, 0f
+                )
+            )
+            CameraFilter.CYBER_NEON -> ColorMatrix(
+                floatArrayOf(
+                    1.15f, -0.06f, 0.18f, 0f, -8f,
+                    -0.04f, 0.95f, 0.12f, 0f, 0f,
+                    0.12f, 0.16f, 1.28f, 0f, 12f,
+                    0f, 0f, 0f, 1f, 0f
+                )
+            )
+            CameraFilter.BLEACH_BYPASS -> ColorMatrix().apply {
+                setSaturation(0.45f)
+                postConcat(
+                    ColorMatrix(
+                        floatArrayOf(
+                            1.28f, 0f, 0f, 0f, -24f,
+                            0f, 1.28f, 0f, 0f, -24f,
+                            0f, 0f, 1.28f, 0f, -22f,
+                            0f, 0f, 0f, 1f, 0f
+                        )
+                    )
+                )
+            }
+            CameraFilter.VINTAGE_70S -> ColorMatrix(
+                floatArrayOf(
+                    1.08f, 0.12f, 0.02f, 0f, 12f,
+                    0.04f, 0.98f, 0.02f, 0f, 10f,
+                    0f, 0.06f, 0.78f, 0f, 14f,
+                    0f, 0f, 0f, 1f, 0f
+                )
+            )
+            CameraFilter.NORDIC_COOL -> ColorMatrix().apply {
+                setSaturation(0.75f)
+                postConcat(
+                    ColorMatrix(
+                        floatArrayOf(
+                            0.90f, 0f, 0.04f, 0f, -4f,
+                            0f, 1.00f, 0.06f, 0f, 2f,
+                            0.04f, 0.08f, 1.18f, 0f, 10f,
+                            0f, 0f, 0f, 1f, 0f
+                        )
+                    )
+                )
+            }
+            CameraFilter.AMBER -> ColorMatrix(
+                floatArrayOf(
+                    1.18f, 0.06f, 0f, 0f, 12f,
+                    0f, 1.04f, 0f, 0f, 4f,
+                    0f, 0f, 0.80f, 0f, -2f,
+                    0f, 0f, 0f, 1f, 0f
+                )
+            )
+            CameraFilter.MOONLIGHT -> ColorMatrix().apply {
+                setSaturation(0.82f)
+                postConcat(
+                    ColorMatrix(
+                        floatArrayOf(
+                            0.84f, 0f, 0.06f, 0f, -10f,
+                            0f, 0.94f, 0.08f, 0f, -4f,
+                            0.08f, 0.12f, 1.26f, 0f, 12f,
+                            0f, 0f, 0f, 1f, 0f
+                        )
+                    )
+                )
+            }
+            CameraFilter.PASTEL_SOFT -> ColorMatrix().apply {
+                setSaturation(0.88f)
+                postConcat(
+                    ColorMatrix(
+                        floatArrayOf(
+                            0.98f, 0.04f, 0.02f, 0f, 18f,
+                            0.02f, 0.96f, 0.04f, 0f, 16f,
+                            0.02f, 0.02f, 1.02f, 0f, 20f,
+                            0f, 0f, 0f, 1f, 0f
+                        )
+                    )
+                )
+            }
+            CameraFilter.VIVID -> ColorMatrix().apply { setSaturation(1.45f) }
             CameraFilter.CINEMA -> ColorMatrix(
                 floatArrayOf(
                     0.96f, 0.04f, 0.02f, 0f, -6f,
                     0.02f, 1.04f, 0.04f, 0f, 0f,
-                    0.04f, 0.08f, 1.12f, 0f, 6f,
+                    0.04f, 0.08f, 1.14f, 0f, 8f,
                     0f, 0f, 0f, 1f, 0f
                 )
             )
@@ -79,9 +196,9 @@ object ImageProcessingPipeline {
                 postConcat(
                     ColorMatrix(
                         floatArrayOf(
-                            1.35f, 0f, 0f, 0f, -36f,
-                            0f, 1.35f, 0f, 0f, -36f,
-                            0f, 0f, 1.35f, 0f, -36f,
+                            1.38f, 0f, 0f, 0f, -40f,
+                            0f, 1.38f, 0f, 0f, -40f,
+                            0f, 0f, 1.38f, 0f, -40f,
                             0f, 0f, 0f, 1f, 0f
                         )
                     )
