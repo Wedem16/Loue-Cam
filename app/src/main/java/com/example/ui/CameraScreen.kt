@@ -1,0 +1,730 @@
+package com.example.ui
+
+import android.Manifest
+import android.content.Context
+import android.content.pm.PackageManager
+import android.graphics.SurfaceTexture
+import android.os.Build
+import android.view.Surface
+import android.view.TextureView
+import android.view.WindowManager
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.CameraAlt
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.R
+import com.example.camera.model.AspectRatioOption
+import com.example.camera.model.CameraMode
+import com.example.camera.model.CameraUiState
+import com.example.camera.model.MoreSubMode
+import com.example.camera.viewmodel.CameraViewModel
+import com.example.ui.components.DraggableFloatingShutter
+import com.example.ui.components.FilterStripBar
+import com.example.ui.components.HardwareDiagnosticsSheet
+import com.example.ui.components.HonorBottomDeck
+import com.example.ui.components.HonorTopBar
+import com.example.ui.components.MoreModesOverlay
+import com.example.ui.components.ProModeOverlay
+import com.example.ui.components.QuickControlsDrawerOverlay
+import com.example.ui.components.QuickPreviewSheet
+import com.example.ui.components.SettingsScreen
+import com.example.ui.components.VideoSpecificationsSheet
+import com.example.ui.components.ViewfinderOverlays
+import com.example.ui.components.ViewfinderZoomAndSideTools
+import com.example.ui.theme.CharcoalDeck
+import com.example.ui.theme.CrispOffWhite
+import com.example.ui.theme.GraphiteSurface
+import com.example.ui.theme.MutedSlate
+import com.example.ui.theme.ObsidianCanvas
+import com.example.ui.theme.SettingsCardSurface
+import com.example.ui.theme.SlateBorder
+import com.example.ui.theme.StudioAmber
+
+@Composable
+fun CameraScreen(
+    viewModel: CameraViewModel,
+    modifier: Modifier = Modifier
+) {
+    val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+    val previewAspectRatio by viewModel.previewAspectRatio.collectAsStateWithLifecycle()
+
+    val requiredPermissions = rememberRequiredPermissions()
+    val permissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) { grants ->
+        val camGranted = grants[Manifest.permission.CAMERA]
+            ?: hasPermission(context, Manifest.permission.CAMERA)
+        val audioGranted = grants[Manifest.permission.RECORD_AUDIO]
+            ?: hasPermission(context, Manifest.permission.RECORD_AUDIO)
+        val legacyStorageGranted = if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.P) {
+            grants[Manifest.permission.WRITE_EXTERNAL_STORAGE]
+                ?: hasPermission(context, Manifest.permission.WRITE_EXTERNAL_STORAGE)
+        } else {
+            true
+        }
+        val locationGranted = hasPermission(context, Manifest.permission.ACCESS_COARSE_LOCATION)
+        viewModel.updatePermissions(camGranted, audioGranted, legacyStorageGranted, locationGranted)
+    }
+
+    val locationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        viewModel.updatePermissions(
+            hasCamera = uiState.hasCameraPermission,
+            hasAudio = uiState.hasAudioPermission,
+            hasLegacyStorage = uiState.hasLegacyStoragePermission,
+            hasLocation = granted
+        )
+    }
+
+    LaunchedEffect(Unit) {
+        val cam = hasPermission(context, Manifest.permission.CAMERA)
+        val audio = hasPermission(context, Manifest.permission.RECORD_AUDIO)
+        val legacy = if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.P) {
+            hasPermission(context, Manifest.permission.WRITE_EXTERNAL_STORAGE)
+        } else {
+            true
+        }
+        val loc = hasPermission(context, Manifest.permission.ACCESS_COARSE_LOCATION)
+        viewModel.updatePermissions(cam, audio, legacy, loc)
+        if (!cam) {
+            permissionLauncher.launch(requiredPermissions)
+        }
+    }
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> {
+                    viewModel.onLifecycleResume(getDisplayRotation(context))
+                }
+                Lifecycle.Event.ON_PAUSE -> {
+                    viewModel.onLifecyclePause()
+                }
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
+
+    if (uiState.showSettingsScreen) {
+        SettingsScreen(
+            uiState = uiState,
+            onBack = { viewModel.setSettingsScreenVisible(false) },
+            onUpdateSettings = viewModel::updateSettings,
+            onSetVideoResFps = viewModel::setVideoResolutionAndFps,
+            onSetVideoFormat = viewModel::setVideoFormat,
+            onSetVideoBitrate = viewModel::setVideoBitrate,
+            onRequestLocationTag = {
+                if (!hasPermission(context, Manifest.permission.ACCESS_COARSE_LOCATION)) {
+                    locationPermissionLauncher.launch(Manifest.permission.ACCESS_COARSE_LOCATION)
+                }
+            },
+            onOpenDiagnostics = { viewModel.setDiagnosticsSheetVisible(true) },
+            onRestoreDefaults = viewModel::restoreDefaultSettings
+        )
+    } else {
+        BoxWithConstraints(
+            modifier = modifier
+                .fillMaxSize()
+                .background(ObsidianCanvas)
+        ) {
+            val isExpandedWidth = maxWidth >= 720.dp
+
+            if (!uiState.hasCameraPermission) {
+                PermissionRequestView(
+                    onRequestPermissions = { permissionLauncher.launch(requiredPermissions) },
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .statusBarsPadding()
+                        .navigationBarsPadding()
+                )
+            } else if (isExpandedWidth) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .statusBarsPadding()
+                        .navigationBarsPadding()
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxHeight()
+                    ) {
+                        HonorTopBar(
+                            uiState = uiState,
+                            onToggleAiScan = viewModel::toggleAiEnhance,
+                            onCycleFlash = viewModel::cycleFlashMode,
+                            onToggleFilterStrip = viewModel::toggleFilterStrip,
+                            onTogglePhotoHdr = viewModel::togglePhotoHdr,
+                            onToggleLivePhoto = viewModel::toggleLivePhoto,
+                            onToggleQuickDrawer = viewModel::toggleQuickControlsDrawer,
+                            onCycleProFormat = viewModel::cycleProFormat,
+                            onOpenVideoSpecPicker = viewModel::toggleVideoSpecPicker,
+                            onOpenDiagnostics = { viewModel.setDiagnosticsSheetVisible(true) },
+                            onOpenSettings = { viewModel.setSettingsScreenVisible(true) }
+                        )
+                        CameraViewfinderArea(
+                            uiState = uiState,
+                            previewAspectRatio = previewAspectRatio,
+                            viewModel = viewModel,
+                            context = context,
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxWidth()
+                        )
+                    }
+
+                    Column(
+                        modifier = Modifier
+                            .width(340.dp)
+                            .fillMaxHeight()
+                            .background(ObsidianCanvas),
+                        verticalArrangement = Arrangement.Bottom
+                    ) {
+                        HonorBottomDeck(
+                            uiState = uiState,
+                            onSelectMode = viewModel::selectMode,
+                            onToggleQuickDrawer = viewModel::toggleQuickControlsDrawer,
+                            onShutterClick = viewModel::onShutterClick,
+                            onShutterLongPress = viewModel::onShutterLongPressBurst,
+                            onSwitchFacing = viewModel::switchCameraFacing,
+                            onQuickSwitchVideo = { viewModel.selectMode(CameraMode.VIDEO) },
+                            onOpenQuickPreview = { viewModel.setQuickPreviewSheetVisible(true) }
+                        )
+                    }
+                }
+            } else {
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .statusBarsPadding()
+                        .navigationBarsPadding()
+                ) {
+                    HonorTopBar(
+                        uiState = uiState,
+                        onToggleAiScan = viewModel::toggleAiEnhance,
+                        onCycleFlash = viewModel::cycleFlashMode,
+                        onToggleFilterStrip = viewModel::toggleFilterStrip,
+                        onTogglePhotoHdr = viewModel::togglePhotoHdr,
+                        onToggleLivePhoto = viewModel::toggleLivePhoto,
+                        onToggleQuickDrawer = viewModel::toggleQuickControlsDrawer,
+                        onCycleProFormat = viewModel::cycleProFormat,
+                        onOpenVideoSpecPicker = viewModel::toggleVideoSpecPicker,
+                        onOpenDiagnostics = { viewModel.setDiagnosticsSheetVisible(true) },
+                        onOpenSettings = { viewModel.setSettingsScreenVisible(true) }
+                    )
+
+                    CameraViewfinderArea(
+                        uiState = uiState,
+                        previewAspectRatio = previewAspectRatio,
+                        viewModel = viewModel,
+                        context = context,
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth()
+                    )
+
+                    HonorBottomDeck(
+                        uiState = uiState,
+                        onSelectMode = viewModel::selectMode,
+                        onToggleQuickDrawer = viewModel::toggleQuickControlsDrawer,
+                        onShutterClick = viewModel::onShutterClick,
+                        onShutterLongPress = viewModel::onShutterLongPressBurst,
+                        onSwitchFacing = viewModel::switchCameraFacing,
+                        onQuickSwitchVideo = { viewModel.selectMode(CameraMode.VIDEO) },
+                        onOpenQuickPreview = { viewModel.setQuickPreviewSheetVisible(true) }
+                    )
+                }
+            }
+
+            // Countdown Timer Overlay (when Timer 2s/5s/10s is active)
+            if (uiState.countdownRemainingSec > 0) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(Color(0x66000000)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = "${uiState.countdownRemainingSec}",
+                        style = MaterialTheme.typography.displaySmall,
+                        color = StudioAmber,
+                        fontSize = 72.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            }
+
+            // Screen-off recording power-save dim overlay (after 2 min recording)
+            if (uiState.isScreenDimmedForRecording) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(Color(0xF5000000))
+                        .clickable { viewModel.onTapToFocus(0.5f, 0.5f) },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = "Screen-off Recording Active\nTap screen to wake viewfinder",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MutedSlate,
+                        textAlign = TextAlign.Center
+                    )
+                }
+            }
+
+            // Status / HDR / Processing Banner
+            val bannerText = uiState.processingBannerText ?: uiState.statusMessage
+            AnimatedVisibility(
+                visible = bannerText != null,
+                enter = fadeIn(),
+                exit = fadeOut(),
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .statusBarsPadding()
+                    .padding(top = 60.dp, start = 20.dp, end = 20.dp)
+            ) {
+                if (bannerText != null) {
+                    Text(
+                        text = bannerText,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = CrispOffWhite,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(SettingsCardSurface.copy(alpha = 0.94f))
+                            .border(1.dp, StudioAmber.copy(alpha = 0.7f), RoundedCornerShape(12.dp))
+                            .padding(horizontal = 14.dp, vertical = 8.dp)
+                            .testTag("status_banner")
+                    )
+                }
+            }
+        }
+    }
+
+    if (uiState.showVideoSpecPicker) {
+        VideoSpecificationsSheet(
+            uiState = uiState,
+            onSelectResFps = viewModel::setVideoResolutionAndFps,
+            onSelectFormat = viewModel::setVideoFormat,
+            onSelectBitrate = viewModel::setVideoBitrate,
+            onToggleEis = { viewModel.updateSettings { it.copy(eisEnabled = !it.eisEnabled) } },
+            onToggleHorizonLock = {
+                viewModel.updateSettings {
+                    val next = !it.horizonLockEnabled
+                    it.copy(horizonLockEnabled = next, eisEnabled = if (next) true else it.eisEnabled)
+                }
+            },
+            onCropMarginChange = { m -> viewModel.updateSettings { it.copy(eisCropMarginPercent = m) } },
+            onDismiss = viewModel::toggleVideoSpecPicker
+        )
+    }
+
+    if (uiState.showDiagnosticsSheet) {
+        HardwareDiagnosticsSheet(
+            uiState = uiState,
+            onSelectCamera = viewModel::selectCameraDevice,
+            onDismiss = { viewModel.setDiagnosticsSheetVisible(false) }
+        )
+    }
+
+    if (uiState.showQuickPreviewSheet) {
+        QuickPreviewSheet(
+            uiState = uiState,
+            onDismiss = { viewModel.setQuickPreviewSheetVisible(false) }
+        )
+    }
+}
+
+@Composable
+private fun CameraViewfinderArea(
+    uiState: CameraUiState,
+    previewAspectRatio: Float,
+    viewModel: CameraViewModel,
+    context: Context,
+    modifier: Modifier = Modifier
+) {
+    val isMoreGrid = uiState.activeMode == CameraMode.MORE && uiState.activeMoreSubMode == MoreSubMode.NONE
+    val isVideo = uiState.activeMode == CameraMode.VIDEO ||
+        (uiState.activeMode == CameraMode.MORE &&
+            (uiState.activeMoreSubMode == MoreSubMode.SLOW_MO ||
+                uiState.activeMoreSubMode == MoreSubMode.TIME_LAPSE))
+
+    Box(
+        modifier = modifier
+            .clipToBounds()
+            .background(ObsidianCanvas)
+            .pointerInput(isMoreGrid) {
+                if (!isMoreGrid) {
+                    detectTransformGestures { _, _, zoom, _ ->
+                        if (zoom != 1f) {
+                            viewModel.updateZoomRatio(uiState.zoomRatio * zoom)
+                        }
+                    }
+                }
+            }
+            .pointerInput(isMoreGrid) {
+                if (!isMoreGrid) {
+                    detectTapGestures { offset ->
+                        val nx = (offset.x / size.width.toFloat().coerceAtLeast(1f)).coerceIn(0f, 1f)
+                        val ny = (offset.y / size.height.toFloat().coerceAtLeast(1f)).coerceIn(0f, 1f)
+                        viewModel.onTapToFocus(nx, ny)
+                    }
+                }
+            }
+            .testTag("camera_viewfinder_box"),
+        contentAlignment = Alignment.Center
+    ) {
+        val eisScale = if (uiState.settings.eisEnabled) {
+            1f + (uiState.settings.eisCropMarginPercent / 100f) * 0.65f
+        } else {
+            1f
+        }
+
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .aspectRatio(previewAspectRatio.coerceIn(0.55f, 1.85f), matchHeightConstraintsFirst = true)
+                .clipToBounds()
+        ) {
+            AndroidView(
+                factory = { ctx ->
+                    TextureView(ctx).apply {
+                        surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                            override fun onSurfaceTextureAvailable(
+                                surface: SurfaceTexture,
+                                width: Int,
+                                height: Int
+                            ) {
+                                viewModel.onSurfaceTextureAvailable(surface, getDisplayRotation(ctx))
+                            }
+
+                            override fun onSurfaceTextureSizeChanged(
+                                surface: SurfaceTexture,
+                                width: Int,
+                                height: Int
+                            ) = Unit
+
+                            override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean {
+                                viewModel.onSurfaceTextureDestroyed()
+                                return true
+                            }
+
+                            override fun onSurfaceTextureUpdated(surface: SurfaceTexture) = Unit
+                        }
+                    }
+                },
+                modifier = Modifier
+                    .fillMaxSize()
+                    .graphicsLayer {
+                        scaleX = eisScale
+                        scaleY = eisScale
+                        translationX = uiState.telemetry.eisOffsetX * size.width
+                        translationY = uiState.telemetry.eisOffsetY * size.height
+                        rotationZ = uiState.telemetry.horizonCompensationDeg
+                    }
+                    .testTag("camera_texture_view")
+            )
+
+            if (uiState.isCapturing) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(ObsidianCanvas.copy(alpha = 0.45f))
+                )
+            }
+
+            if (!isMoreGrid) {
+                ViewfinderOverlays(
+                    gridOverlay = uiState.settings.gridOverlay,
+                    showLevelOverlay = uiState.settings.levelEnabled,
+                    isEisActive = uiState.settings.eisEnabled,
+                    isHorizonLockActive = uiState.settings.horizonLockEnabled,
+                    eisCropMarginPercent = uiState.settings.eisCropMarginPercent,
+                    telemetry = uiState.telemetry,
+                    focusReticle = uiState.focusReticle
+                )
+            }
+        }
+
+        // Active sub-mode chip when launched from MORE (e.g. SLOW-MO, TIME-LAPSE, PANORAMA, etc.)
+        if (uiState.activeMode == CameraMode.MORE && uiState.activeMoreSubMode != MoreSubMode.NONE) {
+            Row(
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(top = 10.dp)
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(Color(0x991C1C1E))
+                    .clickable { viewModel.selectMode(CameraMode.MORE) }
+                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    text = uiState.activeMoreSubMode.label,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = StudioAmber
+                )
+                Text(
+                    text = "×",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = CrispOffWhite
+                )
+            }
+        }
+
+        // Pro Mode Overlay (Screenshot 8)
+        if (uiState.activeMode == CameraMode.PRO) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(bottom = 78.dp)
+            ) {
+                ViewfinderZoomAndSideTools(
+                    uiState = uiState,
+                    onSelectLens = viewModel::selectCameraDevice,
+                    onZoomChange = viewModel::updateZoomRatio,
+                    onToggleAiEnhance = viewModel::toggleAiEnhance,
+                    onToggleFilmLut = viewModel::toggleFilmLut
+                )
+            }
+            ProModeOverlay(
+                uiState = uiState,
+                onSelectParam = viewModel::setSelectedProParamIndex,
+                onUpdatePro = viewModel::updateProControls,
+                onResetPro = viewModel::resetProControls,
+                onOpenDiagnostics = { viewModel.setDiagnosticsSheetVisible(true) }
+            )
+        } else if (!isMoreGrid && !uiState.showQuickControlsDrawer) {
+            // Zoom & Right Side Tools (Screenshot 7)
+            ViewfinderZoomAndSideTools(
+                uiState = uiState,
+                onSelectLens = viewModel::selectCameraDevice,
+                onZoomChange = viewModel::updateZoomRatio,
+                onToggleAiEnhance = viewModel::toggleAiEnhance,
+                onToggleFilmLut = viewModel::toggleFilmLut,
+                modifier = Modifier.align(Alignment.BottomCenter)
+            )
+        }
+
+        // Live Filter Strip
+        FilterStripBar(
+            visible = uiState.showFilterStrip && !isMoreGrid,
+            activeFilter = uiState.activeFilter,
+            onSelectFilter = viewModel::selectFilter,
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .padding(bottom = 64.dp)
+        )
+
+        // Frosted Quick Control Drawer (Screenshot 2)
+        QuickControlsDrawerOverlay(
+            uiState = uiState,
+            onCycleFlash = viewModel::cycleFlashMode,
+            onOpenVideoSpecs = viewModel::toggleVideoSpecPicker,
+            onCycleAspectRatio = {
+                val options = AspectRatioOption.entries
+                if (isVideo) {
+                    val vidOpts = listOf(AspectRatioOption.RATIO_16_9, AspectRatioOption.RATIO_FULL)
+                    val next = vidOpts[(vidOpts.indexOf(uiState.settings.videoAspectRatio) + 1) % vidOpts.size]
+                    viewModel.updateSettings { it.copy(videoAspectRatio = next) }
+                } else {
+                    val next = options[(options.indexOf(uiState.settings.photoAspectRatio) + 1) % options.size]
+                    viewModel.updateSettings { it.copy(photoAspectRatio = next) }
+                }
+            },
+            onToggleMuteAudio = {
+                viewModel.updateSettings { it.copy(muteAudioAndShutter = !it.muteAudioAndShutter) }
+            },
+            onToggleFilters = viewModel::toggleFilterStrip,
+            onCycleGridlines = viewModel::cycleGridOverlay,
+            onToggleLevel = viewModel::toggleLevelOverlay,
+            onToggleFullRes = viewModel::toggleFullResolution,
+            onCycleTimer = {
+                val cycle = listOf(0, 2, 5, 10)
+                val next = cycle[(cycle.indexOf(uiState.settings.timerSeconds) + 1) % cycle.size]
+                viewModel.updateSettings { it.copy(timerSeconds = next) }
+            },
+            onOpenSettings = { viewModel.setSettingsScreenVisible(true) },
+            onCollapse = viewModel::toggleQuickControlsDrawer,
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .padding(bottom = 6.dp)
+        )
+
+        // Draggable Floating Shutter (when enabled in Settings)
+        if (uiState.settings.floatingShutterEnabled && !isMoreGrid) {
+            DraggableFloatingShutter(
+                onClick = viewModel::onShutterClick,
+                modifier = Modifier
+                    .align(Alignment.CenterEnd)
+                    .padding(end = 18.dp)
+            )
+        }
+
+        // 3x3 MORE Modes Grid Overlay (Screenshot 1)
+        if (isMoreGrid) {
+            MoreModesOverlay(
+                activeCamera = uiState.activeCamera,
+                onSelectSubMode = viewModel::selectMoreSubMode
+            )
+        }
+    }
+}
+
+@Composable
+private fun PermissionRequestView(
+    onRequestPermissions: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Column(
+        modifier = modifier.padding(24.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center
+    ) {
+        Column(
+            modifier = Modifier
+                .widthIn(max = 460.dp)
+                .clip(RoundedCornerShape(24.dp))
+                .background(CharcoalDeck)
+                .border(1.dp, SlateBorder, RoundedCornerShape(24.dp))
+                .padding(24.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(64.dp)
+                    .clip(RoundedCornerShape(18.dp))
+                    .background(GraphiteSurface),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.CameraAlt,
+                    contentDescription = null,
+                    tint = StudioAmber,
+                    modifier = Modifier.size(32.dp)
+                )
+            }
+
+            Text(
+                text = stringResource(R.string.permission_camera_title),
+                style = MaterialTheme.typography.titleLarge,
+                color = CrispOffWhite,
+                textAlign = TextAlign.Center
+            )
+
+            Text(
+                text = stringResource(R.string.permission_camera_body),
+                style = MaterialTheme.typography.bodyMedium,
+                color = MutedSlate,
+                textAlign = TextAlign.Center
+            )
+
+            Spacer(modifier = Modifier.height(4.dp))
+
+            Button(
+                onClick = onRequestPermissions,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = StudioAmber,
+                    contentColor = ObsidianCanvas
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .defaultMinSize(minHeight = 52.dp)
+                    .testTag("grant_camera_permission_button")
+            ) {
+                Text(
+                    text = stringResource(R.string.permission_grant_cta),
+                    style = MaterialTheme.typography.labelLarge
+                )
+            }
+        }
+    }
+}
+
+private fun rememberRequiredPermissions(): Array<String> {
+    val perms = mutableListOf(
+        Manifest.permission.CAMERA,
+        Manifest.permission.RECORD_AUDIO
+    )
+    if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.P) {
+        perms.add(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+    }
+    return perms.toTypedArray()
+}
+
+private fun hasPermission(context: Context, permission: String): Boolean {
+    return ContextCompat.checkSelfPermission(context, permission) == PackageManager.PERMISSION_GRANTED
+}
+
+@Suppress("DEPRECATION")
+private fun getDisplayRotation(context: Context): Int {
+    return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+        context.display?.rotation ?: Surface.ROTATION_0
+    } else {
+        val wm = context.getSystemService(Context.WINDOW_SERVICE) as? WindowManager
+        wm?.defaultDisplay?.rotation ?: Surface.ROTATION_0
+    }
+}

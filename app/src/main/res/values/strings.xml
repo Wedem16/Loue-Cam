@@ -1,0 +1,22 @@
+<resources>
+    <string name="app_name">Optic 600</string>
+    <string name="permission_camera_title">Camera &amp; Audio Access</string>
+    <string name="permission_camera_body">Optic 600 requires Camera access for live viewfinder and RAW/photo capture, and Microphone access for video audio recording.</string>
+    <string name="permission_grant_cta">Enable Camera</string>
+    <string name="permission_denied_rationale">Camera permission is needed to inspect Level 3 hardware capabilities and open the viewfinder.</string>
+    <string name="cd_shutter_button">Capture photo or toggle video recording</string>
+    <string name="cd_switch_camera">Switch between rear and front cameras</string>
+    <string name="cd_gallery_preview">Open last captured media preview</string>
+    <string name="cd_diagnostics">Open Camera2 hardware diagnostics</string>
+    <string name="cd_flash_toggle">Cycle rear flash mode</string>
+    <string name="cd_raw_toggle">Toggle RAW DNG capture</string>
+    <string name="cd_eis_toggle">Toggle gyroscope electronic image stabilization</string>
+    <string name="cd_horizon_toggle">Toggle horizon lock</string>
+    <string name="cd_resolution_toggle">Toggle 12.4MP binned and 200MP full resolution</string>
+    <string name="cd_grid_toggle">Cycle composition grid overlay</string>
+    <string name="cd_histogram_toggle">Toggle live luminance histogram</string>
+    <string name="cd_level_toggle">Toggle digital spirit level</string>
+    <string name="cd_pro_drawer">Toggle manual Pro controls drawer</string>
+    <string name="cd_video_settings">Open video and stabilization settings</string>
+    <string name="stabilization_disclaimer">Gyroscope EIS only (No OIS hardware promised)</string>
+</resources>

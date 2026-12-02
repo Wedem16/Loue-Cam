@@ -1,0 +1,397 @@
+package com.example.ui.components
+
+import android.content.Intent
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.PhotoLibrary
+import androidx.compose.material.icons.outlined.PlayArrow
+import androidx.compose.material.icons.outlined.Share
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.unit.dp
+import coil.compose.AsyncImage
+import com.example.R
+import com.example.camera.model.CameraDeviceInfo
+import com.example.camera.model.CameraUiState
+import com.example.ui.theme.CrispOffWhite
+import com.example.ui.theme.DeepAmberContainer
+import com.example.ui.theme.GraphiteSurface
+import com.example.ui.theme.MutedSlate
+import com.example.ui.theme.ObsidianCanvas
+import com.example.ui.theme.SettingsCardSurface
+import com.example.ui.theme.SlateBorder
+import com.example.ui.theme.StudioAmber
+import com.example.ui.theme.TelemetryEmerald
+import java.util.Locale
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun HardwareDiagnosticsSheet(
+    uiState: CameraUiState,
+    onSelectCamera: (CameraDeviceInfo) -> Unit,
+    onDismiss: () -> Unit
+) {
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        containerColor = SettingsCardSurface,
+        contentColor = CrispOffWhite
+    ) {
+        LazyColumn(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 28.dp)
+                .testTag("hardware_diagnostics_sheet"),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            item {
+                Text(
+                    text = "Camera2 Runtime Capability Probe",
+                    style = MaterialTheme.typography.titleLarge,
+                    color = CrispOffWhite
+                )
+                Text(
+                    text = stringResource(R.string.stabilization_disclaimer),
+                    style = MaterialTheme.typography.labelMedium,
+                    color = StudioAmber,
+                    modifier = Modifier.padding(top = 4.dp)
+                )
+            }
+
+            if (uiState.probedCameras.isEmpty()) {
+                item {
+                    Text(
+                        text = "No Camera2 devices reported by CameraManager on this device.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MutedSlate
+                    )
+                }
+            } else {
+                items(uiState.probedCameras, key = { it.cameraId }) { cam ->
+                    val isActive = cam.cameraId == uiState.activeCamera?.cameraId
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(if (isActive) DeepAmberContainer.copy(alpha = 0.45f) else GraphiteSurface)
+                            .border(
+                                1.dp,
+                                if (isActive) StudioAmber else SlateBorder,
+                                RoundedCornerShape(14.dp)
+                            )
+                            .clickable {
+                                onSelectCamera(cam)
+                                onDismiss()
+                            }
+                            .padding(14.dp)
+                            .testTag("diag_camera_${cam.cameraId}"),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "Camera ID ${cam.cameraId} · ${cam.facing.label}",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = CrispOffWhite
+                            )
+                            Text(
+                                text = cam.hardwareLevel.label,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = if (cam.isLevel3Supported) TelemetryEmerald else StudioAmber
+                            )
+                        }
+
+                        Text(
+                            text = "${cam.referenceSpec.marketingLabel} · ${cam.referenceSpec.sensorFormat} · ${cam.referenceSpec.apertureLabel} · ${cam.referenceSpec.equivalentFocalMm}mm eq.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MutedSlate
+                        )
+
+                        val binnedStr = cam.binnedPhotoSize?.let { "${it.width}×${it.height}" } ?: "N/A"
+                        val fullStr = cam.fullResPhotoSize?.let { "${it.width}×${it.height}" } ?: "Not reported"
+                        Text(
+                            text = "Probed Output: ${String.format(Locale.US, "%.1f", cam.reportedMegapixels)} MP | Default Binned: $binnedStr | Full-Res: $fullStr",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = CrispOffWhite
+                        )
+
+                        Text(
+                            text = "RAW DNG: ${if (cam.supportsRawDng) "Supported" else "No"} · 10-bit HDR/Dolby: ${if (cam.supportsTenBitHdrVideo) "Supported" else "HEVC Fallback"} · Flash: ${if (cam.hasFlash) "Rear Yes" else "No"}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MutedSlate
+                        )
+
+                        val fpsStr = cam.supportedAeFpsRanges.joinToString(", ") { "[${it.lower}-${it.upper}]" }
+                        Text(
+                            text = "AE FPS Ranges: ${fpsStr.ifEmpty { "None" }}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MutedSlate
+                        )
+
+                        val hsStr = cam.supportedHighSpeedProfiles.joinToString(", ") { it.label }
+                        Text(
+                            text = "Constrained High-Speed: ${hsStr.ifEmpty { "Unsupported" }}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (cam.supportsConstrainedHighSpeed) TelemetryEmerald else MutedSlate
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun QuickPreviewSheet(
+    uiState: CameraUiState,
+    onDismiss: () -> Unit
+) {
+    val context = LocalContext.current
+    var selectedItem by remember(uiState.latestMedia) { mutableStateOf(uiState.latestMedia) }
+    var pickedExternalUri by remember { mutableStateOf<Uri?>(null) }
+
+    val photoPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        if (uri != null) {
+            pickedExternalUri = uri
+        }
+    }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        containerColor = SettingsCardSurface,
+        contentColor = CrispOffWhite
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 28.dp)
+                .testTag("quick_preview_sheet"),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "Quick Capture Preview",
+                    style = MaterialTheme.typography.titleLarge,
+                    color = CrispOffWhite
+                )
+                selectedItem?.let {
+                    Text(
+                        text = it.kind.badge,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = StudioAmber
+                    )
+                }
+            }
+
+            val previewUri = pickedExternalUri ?: selectedItem?.uri
+            val isVideoPreview = pickedExternalUri == null && selectedItem?.isVideo == true
+
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(260.dp)
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(ObsidianCanvas)
+                    .border(1.dp, SlateBorder, RoundedCornerShape(16.dp)),
+                contentAlignment = Alignment.Center
+            ) {
+                if (previewUri != null) {
+                    if (isVideoPreview) {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.PlayArrow,
+                                contentDescription = null,
+                                tint = StudioAmber,
+                                modifier = Modifier.size(48.dp)
+                            )
+                            Text(
+                                text = selectedItem?.fileName ?: "Video Ready",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = CrispOffWhite
+                            )
+                        }
+                    } else {
+                        AsyncImage(
+                            model = previewUri,
+                            contentDescription = stringResource(R.string.cd_gallery_preview),
+                            contentScale = ContentScale.Fit,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                } else {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.PhotoLibrary,
+                            contentDescription = null,
+                            tint = MutedSlate,
+                            modifier = Modifier.size(40.dp)
+                        )
+                        Text(
+                            text = "Capture a photo, DNG RAW, or video to preview here.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MutedSlate
+                        )
+                    }
+                }
+            }
+
+            if (pickedExternalUri == null && selectedItem != null) {
+                Text(
+                    text = "${selectedItem!!.fileName}\n${selectedItem!!.metadataSummary}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MutedSlate
+                )
+            }
+
+            if (uiState.capturedHistory.size > 1) {
+                LazyRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    items(uiState.capturedHistory, key = { "${it.uri}_${it.timestampMs}" }) { item ->
+                        val active = item.uri == selectedItem?.uri && pickedExternalUri == null
+                        Box(
+                            modifier = Modifier
+                                .size(56.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(GraphiteSurface)
+                                .border(
+                                    1.5.dp,
+                                    if (active) StudioAmber else SlateBorder,
+                                    RoundedCornerShape(10.dp)
+                                )
+                                .clickable {
+                                    pickedExternalUri = null
+                                    selectedItem = item
+                                },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            if (item.isVideo) {
+                                Icon(
+                                    imageVector = Icons.Outlined.PlayArrow,
+                                    contentDescription = null,
+                                    tint = StudioAmber
+                                )
+                            } else {
+                                AsyncImage(
+                                    model = item.uri,
+                                    contentDescription = item.fileName,
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier.matchParentSize()
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                OutlinedButton(
+                    onClick = {
+                        photoPickerLauncher.launch(
+                            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)
+                        )
+                    },
+                    modifier = Modifier
+                        .weight(1f)
+                        .defaultMinSize(minHeight = 48.dp)
+                        .testTag("photo_picker_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.PhotoLibrary,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.size(6.dp))
+                    Text("Photo Picker")
+                }
+
+                if (previewUri != null) {
+                    Button(
+                        onClick = {
+                            val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                                type = if (isVideoPreview) "video/mp4" else "image/*"
+                                putExtra(Intent.EXTRA_STREAM, previewUri)
+                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                            }
+                            context.startActivity(Intent.createChooser(shareIntent, "Share Capture"))
+                        },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = StudioAmber,
+                            contentColor = ObsidianCanvas
+                        ),
+                        modifier = Modifier
+                            .weight(1f)
+                            .defaultMinSize(minHeight = 48.dp)
+                            .testTag("share_capture_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.Share,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.size(6.dp))
+                        Text("Share")
+                    }
+                }
+            }
+        }
+    }
+}

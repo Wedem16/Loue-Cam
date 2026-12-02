@@ -1,0 +1,422 @@
+package com.example.camera.probe
+
+import android.content.Context
+import android.graphics.ImageFormat
+import android.graphics.SurfaceTexture
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraManager
+import android.hardware.camera2.CameraMetadata
+import android.hardware.camera2.params.DynamicRangeProfiles
+import android.hardware.camera2.params.StreamConfigurationMap
+import android.media.MediaRecorder
+import android.os.Build
+import android.util.Range
+import android.util.Size
+import com.example.camera.model.CameraDeviceInfo
+import com.example.camera.model.HardwareLevel
+import com.example.camera.model.HighSpeedProfileConfig
+import com.example.camera.model.Honor600ReferenceSpecs
+import com.example.camera.model.LensFacing
+import com.example.camera.model.VideoProfileConfig
+import kotlin.math.abs
+import kotlin.math.roundToInt
+
+class CameraCapabilityProber(private val context: Context) {
+
+    fun probeAllCameras(): List<CameraDeviceInfo> {
+        val manager = context.getSystemService(Context.CAMERA_SERVICE) as? CameraManager
+            ?: return emptyList()
+
+        val ids = try {
+            manager.cameraIdList.toList()
+        } catch (_: Exception) {
+            emptyList()
+        }
+
+        val rearIds = mutableListOf<String>()
+        val results = mutableListOf<CameraDeviceInfo>()
+
+        for (cameraId in ids) {
+            val chars = try {
+                manager.getCameraCharacteristics(cameraId)
+            } catch (_: Exception) {
+                continue
+            }
+
+            val facingInt = chars.get(CameraCharacteristics.LENS_FACING)
+                ?: CameraCharacteristics.LENS_FACING_BACK
+            if (facingInt == CameraCharacteristics.LENS_FACING_EXTERNAL) {
+                continue
+            }
+            val facing = if (facingInt == CameraCharacteristics.LENS_FACING_FRONT) {
+                LensFacing.FRONT
+            } else {
+                rearIds.add(cameraId)
+                LensFacing.REAR
+            }
+
+            val hwLevelInt = chars.get(CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL)
+            val hardwareLevel = when (hwLevelInt) {
+                CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_3 -> HardwareLevel.LEVEL_3
+                CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_FULL -> HardwareLevel.FULL
+                CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_LIMITED -> HardwareLevel.LIMITED
+                CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_LEGACY -> HardwareLevel.LEGACY
+                CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_EXTERNAL -> HardwareLevel.EXTERNAL
+                else -> HardwareLevel.UNKNOWN
+            }
+
+            val capabilities = chars.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES)
+                ?.toSet() ?: emptySet()
+            val supportsManualSensor = capabilities.contains(
+                CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR
+            )
+            val supportsManualPost = capabilities.contains(
+                CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_POST_PROCESSING
+            )
+            val supportsRawCap = capabilities.contains(
+                CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_RAW
+            )
+            val supportsHighSpeedCap = capabilities.contains(
+                CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_CONSTRAINED_HIGH_SPEED_VIDEO
+            )
+
+            val supportsTenBitHdr = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                capabilities.contains(
+                    CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_DYNAMIC_RANGE_TEN_BIT
+                )
+            } else {
+                false
+            }
+            val dynamicRangeProfiles = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && supportsTenBitHdr) {
+                chars.get(CameraCharacteristics.REQUEST_AVAILABLE_DYNAMIC_RANGE_PROFILES)
+                    ?.supportedProfiles
+                    ?.toList()
+                    ?: listOf(DynamicRangeProfiles.STANDARD)
+            } else {
+                emptyList()
+            }
+
+            val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+            val standardJpegSizes = map?.getOutputSizes(ImageFormat.JPEG)?.toList().orEmpty()
+            val highResJpegSizes = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                map?.getHighResolutionOutputSizes(ImageFormat.JPEG)?.toList().orEmpty()
+            } else {
+                emptyList()
+            }
+            val allJpegSizes = (standardJpegSizes + highResJpegSizes)
+                .distinctBy { "${it.width}x${it.height}" }
+                .sortedByDescending { it.width.toLong() * it.height.toLong() }
+
+            val rawSizes = map?.getOutputSizes(ImageFormat.RAW_SENSOR)?.toList().orEmpty()
+                .sortedByDescending { it.width.toLong() * it.height.toLong() }
+            val previewSizes = map?.getOutputSizes(SurfaceTexture::class.java)?.toList().orEmpty()
+                .sortedByDescending { it.width.toLong() * it.height.toLong() }
+
+            val sensorArraySize = chars.get(CameraCharacteristics.SENSOR_INFO_PIXEL_ARRAY_SIZE)
+            val maxJpegPixels = allJpegSizes.firstOrNull()?.let { it.width.toLong() * it.height.toLong() } ?: 0L
+            val sensorPixels = sensorArraySize?.let { it.width.toLong() * it.height.toLong() } ?: maxJpegPixels
+            val reportedMp = (maxOf(maxJpegPixels, sensorPixels) / 1_000_000.0)
+
+            val binnedSize = selectBinnedPhotoSize(standardJpegSizes, facing)
+            val fullResSize = selectFullResPhotoSize(allJpegSizes, binnedSize)
+
+            val aeFpsRanges = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
+                ?.toList()
+                .orEmpty()
+                .sortedByDescending { it.upper }
+
+            val videoSizes = map?.getOutputSizes(MediaRecorder::class.java)?.toList().orEmpty()
+                .sortedByDescending { it.width.toLong() * it.height.toLong() }
+
+            val videoProfiles = buildSupportedVideoProfiles(videoSizes, aeFpsRanges)
+            val highSpeedProfiles = if (supportsHighSpeedCap && map != null) {
+                buildSupportedHighSpeedProfiles(map)
+            } else {
+                emptyList()
+            }
+
+            val apertures = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_APERTURES)
+            val focalLengths = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)
+            val aperture = apertures?.firstOrNull()
+            val focalLengthMm = focalLengths?.firstOrNull()
+
+            val oisModes = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION)
+            val hasOisHardware = oisModes?.any {
+                it != CameraCharacteristics.LENS_OPTICAL_STABILIZATION_MODE_OFF
+            } == true
+
+            // Rear camera flash only
+            val flashAvailable = (facing == LensFacing.REAR) &&
+                (chars.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true)
+
+            val physicalIds = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                chars.physicalCameraIds.toList()
+            } else {
+                emptyList()
+            }
+
+            val maxDigitalZoom = (chars.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM) ?: 1f)
+                .coerceAtLeast(1f)
+            val zoomRatioRange = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val range = chars.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)
+                if (range != null) range.lower..range.upper else 1f..maxDigitalZoom
+            } else {
+                1f..maxDigitalZoom
+            }
+
+            val evRange = chars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE)
+                ?: Range(0, 0)
+            val evStep = chars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP)?.toFloat() ?: 0f
+
+            val lensBadge = deriveZoomBadge(facing, focalLengthMm, rearIds.indexOf(cameraId))
+            val lensTitle = deriveLensTitle(facing, lensBadge, aperture, focalLengthMm)
+
+            results.add(
+                CameraDeviceInfo(
+                    cameraId = cameraId,
+                    facing = facing,
+                    hardwareLevel = hardwareLevel,
+                    isLevel3Supported = hardwareLevel == HardwareLevel.LEVEL_3,
+                    lensTitle = lensTitle,
+                    zoomBadge = lensBadge,
+                    sensorOrientationDeg = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90,
+                    physicalCameraIds = physicalIds,
+                    sensorPixelArray = sensorArraySize,
+                    reportedMegapixels = reportedMp,
+                    aperture = aperture,
+                    focalLengthMm = focalLengthMm,
+                    hasFlash = flashAvailable,
+                    hasOisHardwareReported = hasOisHardware,
+                    supportsManualSensor = supportsManualSensor,
+                    supportsManualPostProcessing = supportsManualPost,
+                    supportsRawDng = supportsRawCap && rawSizes.isNotEmpty(),
+                    supportsConstrainedHighSpeed = supportsHighSpeedCap && highSpeedProfiles.isNotEmpty(),
+                    supportsTenBitHdrVideo = supportsTenBitHdr,
+                    supportedDynamicRangeProfiles = dynamicRangeProfiles,
+                    binnedPhotoSize = binnedSize,
+                    fullResPhotoSize = fullResSize,
+                    supportedJpegSizes = allJpegSizes,
+                    supportedRawSizes = rawSizes,
+                    supportedPreviewSizes = previewSizes,
+                    supportedVideoSizes = videoSizes,
+                    supportedAeFpsRanges = aeFpsRanges,
+                    supportedVideoProfiles = videoProfiles,
+                    supportedHighSpeedProfiles = highSpeedProfiles,
+                    isoRange = chars.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE),
+                    exposureTimeRangeNs = chars.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE),
+                    minFocusDistance = chars.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f,
+                    maxDigitalZoom = maxDigitalZoom,
+                    zoomRatioRange = zoomRatioRange,
+                    exposureCompRange = evRange,
+                    exposureCompStep = evStep,
+                    referenceSpec = if (facing == LensFacing.REAR) {
+                        Honor600ReferenceSpecs.REAR_SPEC
+                    } else {
+                        Honor600ReferenceSpecs.FRONT_SPEC
+                    }
+                )
+            )
+        }
+
+        return results.sortedWith(
+            compareBy<CameraDeviceInfo> { it.facing != LensFacing.REAR }
+                .thenBy { it.cameraId.toIntOrNull() ?: Int.MAX_VALUE }
+        )
+    }
+
+    private fun selectBinnedPhotoSize(standardSizes: List<Size>, facing: LensFacing): Size? {
+        if (standardSizes.isEmpty()) return null
+        val targetPixels = if (facing == LensFacing.REAR) 12_400_000L else 12_500_000L
+        val standardCandidates = standardSizes.filter {
+            val px = it.width.toLong() * it.height.toLong()
+            px in 1_000_000L..20_000_000L
+        }
+        val pool = standardCandidates.ifEmpty { standardSizes }
+        return pool.minByOrNull { abs(it.width.toLong() * it.height.toLong() - targetPixels) }
+    }
+
+    private fun selectFullResPhotoSize(allSizes: List<Size>, binnedSize: Size?): Size? {
+        val largest = allSizes.firstOrNull() ?: return null
+        val largestPx = largest.width.toLong() * largest.height.toLong()
+        val binnedPx = binnedSize?.let { it.width.toLong() * it.height.toLong() } ?: 0L
+        return if (largestPx > (binnedPx * 1.5).toLong() && largestPx >= 24_000_000L) {
+            largest
+        } else {
+            null
+        }
+    }
+
+    private fun buildSupportedVideoProfiles(
+        videoSizes: List<Size>,
+        aeFpsRanges: List<Range<Int>>
+    ): List<VideoProfileConfig> {
+        val profiles = mutableListOf<VideoProfileConfig>()
+        val supports60 = aeFpsRanges.any { it.upper >= 60 }
+        val maxStandardFpsRange = aeFpsRanges.firstOrNull { it.upper <= 30 }
+            ?: aeFpsRanges.minByOrNull { it.upper }
+            ?: Range(30, 30)
+
+        val range60 = aeFpsRanges.firstOrNull { it.lower == 60 && it.upper == 60 }
+            ?: aeFpsRanges.firstOrNull { it.upper >= 60 }
+
+        val range30 = aeFpsRanges.firstOrNull { it.lower == 30 && it.upper == 30 }
+            ?: aeFpsRanges.firstOrNull { it.upper == 30 }
+            ?: maxStandardFpsRange
+
+        // 4K @ 60fps (when 60fps supported) & 4K @ 30fps
+        findMatchingVideoSize(videoSizes, 3840, 2160)?.let { uhdSize ->
+            if (supports60 && range60 != null) {
+                profiles.add(
+                    VideoProfileConfig(
+                        id = "4k_60",
+                        label = "4K · 60",
+                        size = uhdSize,
+                        targetFps = 60,
+                        fpsRange = range60
+                    )
+                )
+            }
+            profiles.add(
+                VideoProfileConfig(
+                    id = "4k_${range30.upper}",
+                    label = "4K · ${range30.upper}",
+                    size = uhdSize,
+                    targetFps = range30.upper,
+                    fpsRange = range30,
+                    isDefault = false
+                )
+            )
+        }
+
+        // 1080p @ 60fps default
+        findMatchingVideoSize(videoSizes, 1920, 1080)?.let { fhdSize ->
+            val fpsRange = if (supports60 && range60 != null) range60 else range30
+            val fpsVal = fpsRange.upper.coerceAtMost(60)
+            profiles.add(
+                VideoProfileConfig(
+                    id = "1080p_$fpsVal",
+                    label = "1080P · $fpsVal",
+                    size = fhdSize,
+                    targetFps = fpsVal,
+                    fpsRange = fpsRange,
+                    isDefault = true
+                )
+            )
+            if (supports60 && range30.upper != fpsVal) {
+                profiles.add(
+                    VideoProfileConfig(
+                        id = "1080p_${range30.upper}",
+                        label = "1080P · ${range30.upper}",
+                        size = fhdSize,
+                        targetFps = range30.upper,
+                        fpsRange = range30
+                    )
+                )
+            }
+        }
+
+        // 720p @ 60fps
+        findMatchingVideoSize(videoSizes, 1280, 720)?.let { hdSize ->
+            val fpsRange = if (supports60 && range60 != null) range60 else range30
+            val fpsVal = fpsRange.upper.coerceAtMost(60)
+            profiles.add(
+                VideoProfileConfig(
+                    id = "720p_$fpsVal",
+                    label = "720P · $fpsVal",
+                    size = hdSize,
+                    targetFps = fpsVal,
+                    fpsRange = fpsRange
+                )
+            )
+        }
+
+        if (profiles.isEmpty() && videoSizes.isNotEmpty()) {
+            val best = videoSizes.firstOrNull { it.width <= 1920 } ?: videoSizes.first()
+            profiles.add(
+                VideoProfileConfig(
+                    id = "${best.width}x${best.height}_${range30.upper}",
+                    label = "${best.height}P · ${range30.upper}",
+                    size = best,
+                    targetFps = range30.upper,
+                    fpsRange = range30,
+                    isDefault = true
+                )
+            )
+        }
+
+        return profiles
+    }
+
+    private fun buildSupportedHighSpeedProfiles(map: StreamConfigurationMap): List<HighSpeedProfileConfig> {
+        val highSpeedSizes = try {
+            map.highSpeedVideoSizes?.toList().orEmpty()
+        } catch (_: Exception) {
+            emptyList()
+        }
+        if (highSpeedSizes.isEmpty()) return emptyList()
+
+        val result = mutableListOf<HighSpeedProfileConfig>()
+        val targetFpsList = listOf(120, 240)
+        for (targetFps in targetFpsList) {
+            var bestSize: Size? = null
+            var bestRange: Range<Int>? = null
+            for (size in highSpeedSizes.sortedByDescending { it.width.toLong() * it.height.toLong() }) {
+                val ranges = try {
+                    map.getHighSpeedVideoFpsRangesFor(size)?.toList().orEmpty()
+                } catch (_: Exception) {
+                    emptyList()
+                }
+                val match = ranges.firstOrNull { it.upper == targetFps }
+                    ?: ranges.firstOrNull { it.upper >= targetFps }
+                if (match != null) {
+                    bestSize = size
+                    bestRange = match
+                    break
+                }
+            }
+            if (bestSize != null && bestRange != null) {
+                result.add(
+                    HighSpeedProfileConfig(
+                        id = "hs_${bestSize.height}p_$targetFps",
+                        label = "${bestSize.height}P · ${bestRange.upper}fps",
+                        size = bestSize,
+                        targetFps = bestRange.upper,
+                        fpsRange = bestRange
+                    )
+                )
+            }
+        }
+        return result
+    }
+
+    private fun findMatchingVideoSize(sizes: List<Size>, w: Int, h: Int): Size? {
+        return sizes.firstOrNull { it.width == w && it.height == h }
+            ?: sizes.firstOrNull { it.width == h && it.height == w }
+    }
+
+    private fun deriveZoomBadge(facing: LensFacing, focalLengthMm: Float?, rearIndex: Int): String {
+        if (facing == LensFacing.FRONT) return "1x"
+        if (rearIndex == 0) return "1x"
+        val fl = focalLengthMm ?: return "L${rearIndex + 1}"
+        return when {
+            fl < 2.8f -> "0.6"
+            fl > 8.0f -> "4"
+            else -> "${((fl / 5.0f) * 10f).roundToInt() / 10f}"
+        }
+    }
+
+    private fun deriveLensTitle(
+        facing: LensFacing,
+        badge: String,
+        aperture: Float?,
+        focalLengthMm: Float?
+    ): String {
+        val apertureStr = aperture?.let { "f/$it" } ?: if (facing == LensFacing.REAR) "f/1.9" else "f/2.0"
+        return if (facing == LensFacing.REAR) {
+            val focalStr = focalLengthMm?.let { String.format("%.1fmm", it) } ?: "23mm eq."
+            "$badge Rear ($focalStr · $apertureStr)"
+        } else {
+            "Front ($apertureStr · 21mm eq.)"
+        }
+    }
+}

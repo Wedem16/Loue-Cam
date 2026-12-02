@@ -1,0 +1,6 @@
+{
+  "name": "Optic 600",
+  "description": "Pro Camera2 Level 3 photography and videography app calibrated for Honor 600 with RAW DNG, multi-frame HDR, burst, 120/240fps slow-motion, and gyroscope EIS with Horizon Lock.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

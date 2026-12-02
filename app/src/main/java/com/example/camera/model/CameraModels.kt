@@ -1,0 +1,379 @@
+package com.example.camera.model
+
+import android.net.Uri
+import android.util.Range
+import android.util.Size
+
+enum class HardwareLevel(val label: String) {
+    LEVEL_3("LEVEL 3"),
+    FULL("FULL"),
+    LIMITED("LIMITED"),
+    LEGACY("LEGACY"),
+    EXTERNAL("EXTERNAL"),
+    UNKNOWN("UNKNOWN")
+}
+
+enum class LensFacing(val label: String) {
+    REAR("Rear"),
+    FRONT("Front")
+}
+
+enum class CameraMode(val label: String) {
+    NIGHT("NIGHT"),
+    PORTRAIT("PORTRAIT"),
+    PHOTO("PHOTO"),
+    VIDEO("VIDEO"),
+    PRO("PRO"),
+    MORE("MORE")
+}
+
+enum class MoreSubMode(val label: String) {
+    NONE("NONE"),
+    MULTI_VIDEO("MULTI-VIDEO"),
+    SLOW_MO("SLOW-MO"),
+    PANORAMA("PANORAMA"),
+    TIME_LAPSE("TIME-LAPSE"),
+    UNDERWATER("UNDERWATER"),
+    SUPER_MACRO("SUPER MACRO"),
+    HIGH_RES("HIGH-RES"),
+    SCAN_DOCUMENT("SCAN DOCUMENT")
+}
+
+enum class FlashMode(val label: String) {
+    OFF("Off"),
+    AUTO("Auto"),
+    ON("On"),
+    TORCH("Torch")
+}
+
+enum class GridOverlayType(val label: String) {
+    NONE("Off"),
+    THIRDS("3×3"),
+    GOLDEN("Golden"),
+    CROSSHAIR("Cross")
+}
+
+enum class AspectRatioOption(val label: String, val ratio: Float) {
+    RATIO_4_3("4:3", 4f / 3f),
+    RATIO_16_9("16:9", 16f / 9f),
+    RATIO_1_1("1:1", 1f),
+    RATIO_FULL("Full", 20f / 9f)
+}
+
+enum class VideoResolutionOption(val label: String, val shortLabel: String, val width: Int, val height: Int) {
+    UHD_4K("4K UHD (3840×2160)", "4K", 3840, 2160),
+    FHD_1080("1080p FHD (1920×1080)", "1080P", 1920, 1080),
+    HD_720("720p HD (1280×720)", "720P", 1280, 720)
+}
+
+enum class VideoFpsOption(val fps: Int, val label: String) {
+    FPS_24(24, "24 fps"),
+    FPS_30(30, "30 fps"),
+    FPS_60(60, "60 fps")
+}
+
+enum class VideoFormatOption(
+    val label: String,
+    val shortLabel: String,
+    val description: String,
+    val usesHevc: Boolean,
+    val isHdr10Bit: Boolean
+) {
+    DOLBY_VISION_HDR(
+        label = "Dolby Vision HDR",
+        shortLabel = "Dolby HDR",
+        description = "10-bit Dolby Vision dynamic metadata HDR (HEVC)",
+        usesHevc = true,
+        isHdr10Bit = true
+    ),
+    HDR10_PLUS(
+        label = "HDR10+ (10-bit)",
+        shortLabel = "HDR10+",
+        description = "10-bit PQ dynamic tone mapping (HEVC)",
+        usesHevc = true,
+        isHdr10Bit = true
+    ),
+    HLG10_HDR(
+        label = "HLG10 HDR",
+        shortLabel = "HLG10",
+        description = "10-bit Hybrid Log-Gamma broadcast HDR (HEVC)",
+        usesHevc = true,
+        isHdr10Bit = true
+    ),
+    HEVC_STANDARD(
+        label = "HEVC (H.265)",
+        shortLabel = "HEVC",
+        description = "Efficient format · ~35% smaller file size",
+        usesHevc = true,
+        isHdr10Bit = false
+    ),
+    H264_AVC(
+        label = "H.264 (AVC)",
+        shortLabel = "H.264",
+        description = "Standard SDR compatibility across all players",
+        usesHevc = false,
+        isHdr10Bit = false
+    )
+}
+
+enum class VideoBitrateOption(val label: String, val shortLabel: String, val bps: Int) {
+    AUTO("Auto (Adaptive)", "Auto", 0),
+    MBPS_100("100 Mbps (Master)", "100M", 100_000_000),
+    MBPS_60("60 Mbps (High)", "60M", 60_000_000),
+    MBPS_35("35 Mbps (Balanced)", "35M", 35_000_000),
+    MBPS_15("15 Mbps (Compact)", "15M", 15_000_000)
+}
+
+enum class CameraFilter(val label: String) {
+    ORIGINAL("Original"),
+    VIVID("Vivid"),
+    MONO("Mono"),
+    AMBER("Amber"),
+    CINEMA("Cinema"),
+    NOIR("Noir")
+}
+
+enum class MeteringMode(val label: String) {
+    MATRIX("Matrix"),
+    CENTER("Center"),
+    SPOT("Spot")
+}
+
+enum class ProFormatOption(val label: String) {
+    JPG("JPG"),
+    RAW("RAW"),
+    RAW_JPG("RAW+JPG")
+}
+
+data class VideoProfileConfig(
+    val id: String,
+    val label: String,
+    val size: Size,
+    val targetFps: Int,
+    val fpsRange: Range<Int>,
+    val isDefault: Boolean = false
+)
+
+data class HighSpeedProfileConfig(
+    val id: String,
+    val label: String,
+    val size: Size,
+    val targetFps: Int,
+    val fpsRange: Range<Int>
+)
+
+data class Honor600SensorSpec(
+    val marketingLabel: String,
+    val sensorFormat: String,
+    val pixelPitchMicrons: String,
+    val apertureLabel: String,
+    val equivalentFocalMm: Int,
+    val defaultBinnedMp: String,
+    val fullResMp: String?
+)
+
+object Honor600ReferenceSpecs {
+    val REAR_SPEC = Honor600SensorSpec(
+        marketingLabel = "200 MP Sensor (12.4 MP Binned Default)",
+        sensorFormat = "1/1.4\"",
+        pixelPitchMicrons = "0.56 µm",
+        apertureLabel = "f/1.9",
+        equivalentFocalMm = 23,
+        defaultBinnedMp = "12.4 MP",
+        fullResMp = "200 MP"
+    )
+
+    val FRONT_SPEC = Honor600SensorSpec(
+        marketingLabel = "12.5 MP Front",
+        sensorFormat = "Front CMOS",
+        pixelPitchMicrons = "Standard",
+        apertureLabel = "f/2.0",
+        equivalentFocalMm = 21,
+        defaultBinnedMp = "12.5 MP",
+        fullResMp = null
+    )
+}
+
+data class CameraDeviceInfo(
+    val cameraId: String,
+    val facing: LensFacing,
+    val hardwareLevel: HardwareLevel,
+    val isLevel3Supported: Boolean,
+    val lensTitle: String,
+    val zoomBadge: String,
+    val sensorOrientationDeg: Int,
+    val physicalCameraIds: List<String>,
+    val sensorPixelArray: Size?,
+    val reportedMegapixels: Double,
+    val aperture: Float?,
+    val focalLengthMm: Float?,
+    val hasFlash: Boolean,
+    val hasOisHardwareReported: Boolean,
+    val supportsManualSensor: Boolean,
+    val supportsManualPostProcessing: Boolean,
+    val supportsRawDng: Boolean,
+    val supportsConstrainedHighSpeed: Boolean,
+    val supportsTenBitHdrVideo: Boolean,
+    val supportedDynamicRangeProfiles: List<Long>,
+    val binnedPhotoSize: Size?,
+    val fullResPhotoSize: Size?,
+    val supportedJpegSizes: List<Size>,
+    val supportedRawSizes: List<Size>,
+    val supportedPreviewSizes: List<Size>,
+    val supportedVideoSizes: List<Size>,
+    val supportedAeFpsRanges: List<Range<Int>>,
+    val supportedVideoProfiles: List<VideoProfileConfig>,
+    val supportedHighSpeedProfiles: List<HighSpeedProfileConfig>,
+    val isoRange: Range<Int>?,
+    val exposureTimeRangeNs: Range<Long>?,
+    val minFocusDistance: Float,
+    val maxDigitalZoom: Float,
+    val zoomRatioRange: ClosedFloatingPointRange<Float>,
+    val exposureCompRange: Range<Int>,
+    val exposureCompStep: Float,
+    val referenceSpec: Honor600SensorSpec
+) {
+    val canUseFullResToggle: Boolean
+        get() = fullResPhotoSize != null &&
+            binnedPhotoSize != null &&
+            (fullResPhotoSize.width * fullResPhotoSize.height > binnedPhotoSize.width * binnedPhotoSize.height)
+}
+
+data class ProControlsState(
+    val meteringMode: MeteringMode = MeteringMode.MATRIX,
+    val iso: Int = 200,
+    val shutterTimeNs: Long = 20_000_000L, // 1/50s
+    val focusDistance: Float = 0f,
+    val whiteBalanceKelvin: Int = 5200,
+    val exposureCompSteps: Int = 0,
+    val isAutoIso: Boolean = true,
+    val isAutoShutter: Boolean = true,
+    val isAutoFocus: Boolean = true,
+    val isAutoWb: Boolean = true,
+    val format: ProFormatOption = ProFormatOption.JPG
+)
+
+data class CameraSettingsState(
+    // General
+    val watermarkEnabled: Boolean = false,
+    val rememberSettings: Boolean = true,
+    val customizeStatusBarShowHdr: Boolean = true,
+    val customizeStatusBarShowFilter: Boolean = true,
+    val autoLensSwitching: Boolean = true,
+    val aiButtonAction: String = "AI Enhance",
+    // Photo
+    val photoAspectRatio: AspectRatioOption = AspectRatioOption.RATIO_4_3,
+    val focalLengthMm: Int = 23,
+    val smartCapture: Boolean = true,
+    val recommendFilters: Boolean = true,
+    val keepOriginalWithAi: Boolean = true,
+    // Video
+    val videoResolution: VideoResolutionOption = VideoResolutionOption.UHD_4K,
+    val videoFps: VideoFpsOption = VideoFpsOption.FPS_30,
+    val videoFormat: VideoFormatOption = VideoFormatOption.DOLBY_VISION_HDR,
+    val videoBitrate: VideoBitrateOption = VideoBitrateOption.MBPS_60,
+    val videoAspectRatio: AspectRatioOption = AspectRatioOption.RATIO_16_9,
+    val autoFps: Boolean = false,
+    val lockWhiteBalance: Boolean = false,
+    val efficientVideoFormat: Boolean = false,
+    val screenOffRecording: Boolean = false,
+    val audioNoiseReduction: Boolean = true,
+    // Stabilization (EIS only — never OIS)
+    val eisEnabled: Boolean = true,
+    val horizonLockEnabled: Boolean = false,
+    val eisCropMarginPercent: Int = 15,
+    // Other
+    val aiCameraEnabled: Boolean = true,
+    val timerSeconds: Int = 0,
+    val quickLaunchAction: String = "Double-press Volume Down",
+    val gridOverlay: GridOverlayType = GridOverlayType.NONE,
+    val levelEnabled: Boolean = true,
+    val muteAudioAndShutter: Boolean = false,
+    val mirrorFrontCamera: Boolean = true,
+    val floatingShutterEnabled: Boolean = false,
+    val locationTagEnabled: Boolean = false
+)
+
+data class TelemetryState(
+    val lumaHistogram: List<Float> = List(64) { 0f },
+    val pitchDeg: Float = 0f,
+    val rollDeg: Float = 0f,
+    val isLevelAligned: Boolean = false,
+    val eisOffsetX: Float = 0f,
+    val eisOffsetY: Float = 0f,
+    val horizonCompensationDeg: Float = 0f,
+    val gyroMagnitudeRadSec: Float = 0f,
+    val hasGyroscopeSensor: Boolean = false
+)
+
+enum class MediaKind(val badge: String) {
+    JPEG("JPEG"),
+    RAW_DNG("DNG RAW"),
+    HDR("HDR"),
+    BURST("BURST"),
+    NIGHT("NIGHT"),
+    PORTRAIT("PORTRAIT"),
+    PANORAMA("PANORAMA"),
+    VIDEO("VIDEO"),
+    DOLBY_HDR_VIDEO("DOLBY HDR"),
+    SLOW_MO("SLOW-MO")
+}
+
+data class CapturedMediaItem(
+    val uri: Uri,
+    val fileName: String,
+    val kind: MediaKind,
+    val timestampMs: Long,
+    val metadataSummary: String,
+    val isVideo: Boolean = false
+)
+
+data class FocusReticleState(
+    val normalizedX: Float,
+    val normalizedY: Float,
+    val visible: Boolean = false
+)
+
+data class CameraUiState(
+    val hasCameraPermission: Boolean = false,
+    val hasAudioPermission: Boolean = false,
+    val hasLegacyStoragePermission: Boolean = true,
+    val hasLocationPermission: Boolean = false,
+    val probedCameras: List<CameraDeviceInfo> = emptyList(),
+    val activeCamera: CameraDeviceInfo? = null,
+    val activeMode: CameraMode = CameraMode.PHOTO,
+    val activeMoreSubMode: MoreSubMode = MoreSubMode.NONE,
+    val useFullResolution: Boolean = false,
+    val isPhotoHdrEnabled: Boolean = true,
+    val isLivePhotoEnabled: Boolean = false,
+    val isAiEnhanceEnabled: Boolean = true,
+    val isFilmLutEnabled: Boolean = false,
+    val activeFilter: CameraFilter = CameraFilter.ORIGINAL,
+    val showFilterStrip: Boolean = false,
+    val showQuickControlsDrawer: Boolean = false,
+    val showVideoSpecPicker: Boolean = false,
+    val showSettingsScreen: Boolean = false,
+    val showDiagnosticsSheet: Boolean = false,
+    val showQuickPreviewSheet: Boolean = false,
+    val showAboutDialog: Boolean = false,
+    val showHistogram: Boolean = true,
+    val flashMode: FlashMode = FlashMode.OFF,
+    val settings: CameraSettingsState = CameraSettingsState(),
+    val proControls: ProControlsState = ProControlsState(),
+    val selectedProParamIndex: Int = -1,
+    val zoomRatio: Float = 1.0f,
+    val selectedHighSpeedProfile: HighSpeedProfileConfig? = null,
+    val isRecording: Boolean = false,
+    val recordingElapsedMs: Long = 0L,
+    val isScreenDimmedForRecording: Boolean = false,
+    val isCapturing: Boolean = false,
+    val countdownRemainingSec: Int = 0,
+    val burstCount: Int = 0,
+    val panoramaFrameCount: Int = 0,
+    val processingBannerText: String? = null,
+    val telemetry: TelemetryState = TelemetryState(),
+    val focusReticle: FocusReticleState = FocusReticleState(0.5f, 0.5f, visible = false),
+    val latestMedia: CapturedMediaItem? = null,
+    val capturedHistory: List<CapturedMediaItem> = emptyList(),
+    val statusMessage: String? = null
+)
