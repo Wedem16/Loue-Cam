@@ -36,7 +36,6 @@ import androidx.compose.material.icons.outlined.Layers
 import androidx.compose.material.icons.outlined.PhotoLibrary
 import androidx.compose.material.icons.outlined.SaveAlt
 import androidx.compose.material.icons.outlined.Share
-import androidx.compose.material.icons.outlined.UploadFile
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -48,8 +47,6 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
-import androidx.compose.material3.Switch
-import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
@@ -90,12 +87,12 @@ import com.example.ui.theme.TelemetryEmerald
 import kotlinx.coroutines.launch
 
 private val QuickEditPresets = listOf(
+    "Natural Enhance" to com.example.ai.GeminiPhotoEnhancer.AUTO_ENHANCE_NATURAL_PROMPT,
     "Golden Hour" to "Transform the lighting into warm golden hour sunset glow while keeping subjects natural and detailed",
-    "Studio Bokeh" to "Enhance subject sharpness and soften the background into creamy DSLR portrait bokeh",
-    "35mm Film" to "Apply an authentic 35mm analog film color grade with rich contrast and subtle grain",
-    "Cyberpunk Neon" to "Restyle the scene atmosphere with vibrant cyberpunk neon magenta and cyan reflections",
+    "Studio Bokeh" to "Soften the background into creamy DSLR portrait bokeh while keeping natural edge detail",
+    "35mm Film" to "Apply an authentic 35mm analog film color grade with balanced contrast and subtle grain",
     "Clean Scene" to "Remove distracting background clutter and passersby while preserving the main subject cleanly",
-    "Dramatic B&W" to "Convert to high-contrast Leica monochrome black and white photography with crisp tonal depth"
+    "Dramatic B&W" to "Convert to Leica monochrome black and white photography with smooth tonal depth"
 )
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -115,7 +112,7 @@ fun AiPhotoEditorSheet(
 
     LaunchedEffect(targetUri) {
         if (targetUri != null) {
-            editorViewModel.loadImageUri(targetUri, autoRunFromUpload = false)
+            editorViewModel.loadImageUri(targetUri)
         }
     }
 
@@ -123,15 +120,7 @@ fun AiPhotoEditorSheet(
         contract = ActivityResultContracts.PickVisualMedia()
     ) { uri ->
         if (uri != null) {
-            editorViewModel.loadImageUri(uri, autoRunFromUpload = true)
-        }
-    }
-
-    val promptFileLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocument()
-    ) { uri ->
-        if (uri != null) {
-            editorViewModel.loadPromptFile(uri)
+            editorViewModel.loadImageUri(uri)
         }
     }
 
@@ -506,41 +495,6 @@ fun AiPhotoEditorSheet(
                 }
             }
 
-            // Prompt Header Row with Prompt File Uploader + Auto-Edit Switch
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    text = if (state.uploadedPromptFileName != null) {
-                        "Prompt: ${state.uploadedPromptFileName}"
-                    } else {
-                        "Edit Prompt"
-                    },
-                    style = MaterialTheme.typography.labelMedium,
-                    color = if (state.uploadedPromptFileName != null) StudioAmber else MutedSlate,
-                    modifier = Modifier.weight(1f)
-                )
-
-                OutlinedButton(
-                    onClick = {
-                        promptFileLauncher.launch(arrayOf("text/*", "application/json"))
-                    },
-                    modifier = Modifier
-                        .defaultMinSize(minHeight = 44.dp)
-                        .testTag("ai_editor_upload_prompt_button")
-                ) {
-                    Icon(
-                        imageVector = Icons.Outlined.UploadFile,
-                        contentDescription = "Upload Prompt File",
-                        modifier = Modifier.size(16.dp)
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text("Upload Prompt")
-                }
-            }
-
             // Custom Prompt Input Field
             OutlinedTextField(
                 value = state.promptText,
@@ -581,41 +535,6 @@ fun AiPhotoEditorSheet(
                     .fillMaxWidth()
                     .testTag("ai_editor_prompt_input")
             )
-
-            // Auto-Edit on Upload toggle
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(GraphiteSurface)
-                    .border(1.dp, SlateBorder, RoundedCornerShape(12.dp))
-                    .clickable { editorViewModel.setAutoEditOnUpload(!state.autoEditOnUpload) }
-                    .padding(horizontal = 12.dp, vertical = 6.dp)
-                    .testTag("ai_editor_auto_edit_toggle"),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = "Auto-edit on upload",
-                        style = MaterialTheme.typography.labelLarge,
-                        color = CrispOffWhite
-                    )
-                    Text(
-                        text = "Automatically runs Gemini when uploading a prompt file or photo",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MutedSlate
-                    )
-                }
-                Switch(
-                    checked = state.autoEditOnUpload,
-                    onCheckedChange = editorViewModel::setAutoEditOnUpload,
-                    colors = SwitchDefaults.colors(
-                        checkedThumbColor = CrispOffWhite,
-                        checkedTrackColor = StudioAmber
-                    )
-                )
-            }
 
             // Quick Edit Inspiration Chips
             Row(

@@ -80,6 +80,7 @@ import com.example.camera.model.AspectRatioOption
 import com.example.camera.model.CameraSettingsState
 import com.example.camera.model.CameraUiState
 import com.example.camera.model.GridOverlayType
+import com.example.camera.model.PhotoFormatOption
 import com.example.camera.model.VideoBitrateOption
 import com.example.camera.model.VideoFormatOption
 import com.example.camera.model.VideoFpsOption
@@ -99,6 +100,7 @@ private enum class SettingsPickerDialog {
     STATUS_BAR,
     AI_BUTTON,
     PHOTO_ASPECT,
+    PHOTO_FORMAT,
     FOCAL_LENGTH,
     VIDEO_SPECS,
     VIDEO_FORMAT,
@@ -114,6 +116,8 @@ fun SettingsScreen(
     uiState: CameraUiState,
     onBack: () -> Unit,
     onUpdateSettings: ((CameraSettingsState) -> CameraSettingsState) -> Unit,
+    onSetPhotoFormat: (PhotoFormatOption) -> Unit,
+    onToggleAutoAiEnhance: () -> Unit,
     onSetVideoResFps: (VideoResolutionOption, VideoFpsOption) -> Unit,
     onSetVideoFormat: (VideoFormatOption) -> Unit,
     onSetVideoBitrate: (VideoBitrateOption) -> Unit,
@@ -236,6 +240,14 @@ fun SettingsScreen(
                     )
                     CardDivider()
                     SettingsNavRow(
+                        icon = Icons.Outlined.PhotoSizeSelectActual,
+                        title = "Photo format",
+                        trailingValue = s.photoFormat.shortLabel,
+                        testTag = "setting_photo_format",
+                        onClick = { activePicker = SettingsPickerDialog.PHOTO_FORMAT }
+                    )
+                    CardDivider()
+                    SettingsNavRow(
                         icon = Icons.Outlined.CenterFocusStrong,
                         title = "Focal length",
                         trailingValue = "${s.focalLengthMm}mm",
@@ -259,6 +271,15 @@ fun SettingsScreen(
                         checked = s.recommendFilters,
                         testTag = "setting_recommend_filters",
                         onCheckedChange = { v -> onUpdateSettings { it.copy(recommendFilters = v) } }
+                    )
+                    CardDivider()
+                    SettingsSwitchRow(
+                        icon = Icons.Outlined.AutoAwesome,
+                        title = "Auto AI enhance after capture",
+                        subtitle = "Automatically balance exposure & natural color with Gemini after shooting without oversharpening.",
+                        checked = uiState.isAiEnhanceEnabled,
+                        testTag = "setting_auto_ai_enhance",
+                        onCheckedChange = { onToggleAutoAiEnhance() }
                     )
                     CardDivider()
                     SettingsSwitchRow(
@@ -565,6 +586,25 @@ fun SettingsScreen(
         )
     }
 
+    if (activePicker == SettingsPickerDialog.PHOTO_FORMAT) {
+        val activeCam = uiState.activeCamera
+        SingleSelectSheet(
+            title = "Photo Output Format",
+            options = PhotoFormatOption.entries.map { opt ->
+                val availabilitySuffix = when {
+                    opt.needsRaw && activeCam?.supportsRawDng != true -> " (RAW unsupported on lens)"
+                    opt == PhotoFormatOption.HEIC_HIGH_EFFICIENCY && activeCam?.supportsHeicPhoto != true -> " (WebP fallback on lens)"
+                    else -> ""
+                }
+                Triple(opt.label, "${opt.description}$availabilitySuffix", s.photoFormat == opt) to {
+                    onSetPhotoFormat(opt)
+                    activePicker = SettingsPickerDialog.NONE
+                }
+            },
+            onDismiss = { activePicker = SettingsPickerDialog.NONE }
+        )
+    }
+
     if (activePicker == SettingsPickerDialog.PHOTO_ASPECT || activePicker == SettingsPickerDialog.VIDEO_ASPECT) {
         val isVid = activePicker == SettingsPickerDialog.VIDEO_ASPECT
         val list = if (isVid) listOf(AspectRatioOption.RATIO_16_9, AspectRatioOption.RATIO_FULL) else AspectRatioOption.entries
@@ -676,8 +716,9 @@ fun SettingsScreen(
                 Text(
                     "Calibrated for Honor 600 (200MP 1/1.4\" f/1.9 23mm rear / 12.5MP f/2.0 21mm front) on Android 17 (API 37).\n\n" +
                         "Engine: Camera2 Level 3 + CameraX ready\n" +
+                        "Photo Formats: JPG 94%, JPG 100%, PNG Lossless, WebP Lossless, WebP High Efficiency, HEIC/HEIF, RAW DNG, RAW+JPG\n" +
                         "Stabilization: Hardware OIS (when supported) + Gyroscope EIS & Horizon Lock\n" +
-                        "Color & AI: 16 Live ColorMatrix LUTs + Gemini AI Photo Studio\n" +
+                        "Color & AI: 16 Live ColorMatrix LUTs + Auto Gemini Natural Enhance & AI Photo Studio\n" +
                         "Video: 4K@60/30fps, Dolby Vision HDR, HDR10+, HDR10, HLG10, LOG 10-bit, AV1, VP9 WebM, HEVC, H.264 (15–150 Mbps)."
                 )
             },

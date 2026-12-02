@@ -109,6 +109,16 @@ class CameraCapabilityProber(private val context: Context) {
 
             val rawSizes = map?.getOutputSizes(ImageFormat.RAW_SENSOR)?.toList().orEmpty()
                 .sortedByDescending { it.width.toLong() * it.height.toLong() }
+            val supportsHeicPhoto = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && map != null) {
+                try {
+                    map.isOutputSupportedFor(ImageFormat.HEIC) &&
+                        !map.getOutputSizes(ImageFormat.HEIC).isNullOrEmpty()
+                } catch (_: Exception) {
+                    false
+                }
+            } else {
+                false
+            }
             val previewSizes = map?.getOutputSizes(SurfaceTexture::class.java)?.toList().orEmpty()
                 .sortedByDescending { it.width.toLong() * it.height.toLong() }
 
@@ -190,6 +200,7 @@ class CameraCapabilityProber(private val context: Context) {
                     supportsManualSensor = supportsManualSensor,
                     supportsManualPostProcessing = supportsManualPost,
                     supportsRawDng = supportsRawCap && rawSizes.isNotEmpty(),
+                    supportsHeicPhoto = supportsHeicPhoto,
                     supportsConstrainedHighSpeed = supportsHighSpeedCap && highSpeedProfiles.isNotEmpty(),
                     supportsTenBitHdrVideo = supportsTenBitHdr,
                     supportedDynamicRangeProfiles = dynamicRangeProfiles,

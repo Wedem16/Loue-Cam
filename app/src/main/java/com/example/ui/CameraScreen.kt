@@ -185,6 +185,8 @@ fun CameraScreen(
             uiState = uiState,
             onBack = { viewModel.setSettingsScreenVisible(false) },
             onUpdateSettings = viewModel::updateSettings,
+            onSetPhotoFormat = viewModel::setPhotoFormat,
+            onToggleAutoAiEnhance = viewModel::toggleAiEnhance,
             onSetVideoResFps = viewModel::setVideoResolutionAndFps,
             onSetVideoFormat = viewModel::setVideoFormat,
             onSetVideoBitrate = viewModel::setVideoBitrate,
@@ -717,6 +719,8 @@ private fun CameraViewfinderArea(
             onCycleGridlines = viewModel::cycleGridOverlay,
             onToggleLevel = viewModel::toggleLevelOverlay,
             onToggleFullRes = viewModel::toggleFullResolution,
+            onCyclePhotoFormat = viewModel::cyclePhotoFormat,
+            onToggleAiEnhance = viewModel::toggleAiEnhance,
             onCycleTimer = {
                 val cycle = listOf(0, 2, 5, 10)
                 val next = cycle[(cycle.indexOf(uiState.settings.timerSeconds) + 1) % cycle.size]

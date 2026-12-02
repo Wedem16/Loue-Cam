@@ -181,6 +181,74 @@ enum class CameraFilter(val label: String, val swatchHex: Long) {
     NOIR("Noir", 0xFF454950)
 }
 
+enum class PhotoFormatOption(
+    val label: String,
+    val shortLabel: String,
+    val description: String,
+    val mimeType: String,
+    val extension: String,
+    val needsRaw: Boolean = false
+) {
+    JPEG_STANDARD(
+        label = "JPEG (Standard 94%)",
+        shortLabel = "JPG",
+        description = "Fast universal JPEG with natural tonal balance",
+        mimeType = "image/jpeg",
+        extension = "jpg"
+    ),
+    JPEG_MAX(
+        label = "JPEG Ultra (100% Quality)",
+        shortLabel = "JPG 100%",
+        description = "Minimal compression JPEG preserving full sensor micro-detail",
+        mimeType = "image/jpeg",
+        extension = "jpg"
+    ),
+    PNG_LOSSLESS(
+        label = "PNG Lossless (Uncompressed)",
+        shortLabel = "PNG",
+        description = "Lossless 24-bit RGB with zero JPEG compression artifacts",
+        mimeType = "image/png",
+        extension = "png"
+    ),
+    WEBP_LOSSLESS(
+        label = "WebP Lossless",
+        shortLabel = "WebP-L",
+        description = "Lossless WebP archival format (~26% smaller than PNG)",
+        mimeType = "image/webp",
+        extension = "webp"
+    ),
+    WEBP_HIGH(
+        label = "WebP High Efficiency (92%)",
+        shortLabel = "WebP",
+        description = "Modern high-efficiency photo format for crisp detail",
+        mimeType = "image/webp",
+        extension = "webp"
+    ),
+    HEIC_HIGH_EFFICIENCY(
+        label = "HEIF / HEIC",
+        shortLabel = "HEIC",
+        description = "Hardware HEIF photo stream (falls back to WebP if unsupported)",
+        mimeType = "image/heic",
+        extension = "heic"
+    ),
+    RAW_DNG(
+        label = "RAW (DNG 16-bit)",
+        shortLabel = "RAW",
+        description = "Unprocessed Bayer sensor DNG for desktop grading (JPG if unsupported)",
+        mimeType = "image/x-adobe-dng",
+        extension = "dng",
+        needsRaw = true
+    ),
+    RAW_PLUS_JPEG(
+        label = "RAW + JPEG",
+        shortLabel = "RAW+JPG",
+        description = "Simultaneous 16-bit RAW DNG + ready-to-share JPEG",
+        mimeType = "image/jpeg",
+        extension = "jpg",
+        needsRaw = true
+    )
+}
+
 enum class MeteringMode(val label: String) {
     MATRIX("Matrix"),
     CENTER("Center"),
@@ -189,6 +257,10 @@ enum class MeteringMode(val label: String) {
 
 enum class ProFormatOption(val label: String) {
     JPG("JPG"),
+    JPG_MAX("JPG 100"),
+    PNG("PNG"),
+    WEBP("WEBP"),
+    HEIC("HEIC"),
     RAW("RAW"),
     RAW_JPG("RAW+JPG")
 }
@@ -260,6 +332,7 @@ data class CameraDeviceInfo(
     val supportsManualSensor: Boolean,
     val supportsManualPostProcessing: Boolean,
     val supportsRawDng: Boolean,
+    val supportsHeicPhoto: Boolean = false,
     val supportsConstrainedHighSpeed: Boolean,
     val supportsTenBitHdrVideo: Boolean,
     val supportedDynamicRangeProfiles: List<Long>,
@@ -311,9 +384,11 @@ data class CameraSettingsState(
     val aiButtonAction: String = "AI Enhance",
     // Photo
     val photoAspectRatio: AspectRatioOption = AspectRatioOption.RATIO_4_3,
+    val photoFormat: PhotoFormatOption = PhotoFormatOption.JPEG_STANDARD,
     val focalLengthMm: Int = 23,
     val smartCapture: Boolean = true,
     val recommendFilters: Boolean = true,
+    val autoAiEnhance: Boolean = true,
     val keepOriginalWithAi: Boolean = true,
     // Video
     val videoResolution: VideoResolutionOption = VideoResolutionOption.UHD_4K,
@@ -357,6 +432,9 @@ data class TelemetryState(
 
 enum class MediaKind(val badge: String) {
     JPEG("JPEG"),
+    PNG("PNG"),
+    WEBP("WEBP"),
+    HEIC("HEIC"),
     RAW_DNG("DNG RAW"),
     HDR("HDR"),
     BURST("BURST"),

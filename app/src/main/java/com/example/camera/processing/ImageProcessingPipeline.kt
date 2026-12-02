@@ -10,8 +10,10 @@ import android.graphics.Matrix
 import android.graphics.Paint
 import android.hardware.camera2.params.RggbChannelVector
 import android.media.Image
+import android.os.Build
 import com.example.camera.model.AspectRatioOption
 import com.example.camera.model.CameraFilter
+import com.example.camera.model.PhotoFormatOption
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
@@ -213,13 +215,17 @@ object ImageProcessingPipeline {
         aspectRatio: AspectRatioOption,
         mirrorHorizontal: Boolean,
         watermarkText: String?,
-        scanDocumentBoost: Boolean
+        scanDocumentBoost: Boolean = false,
+        photoFormat: PhotoFormatOption = PhotoFormatOption.JPEG_STANDARD
     ): ByteArray = withContext(Dispatchers.Default) {
         val needsEdit = filter != CameraFilter.ORIGINAL ||
             aspectRatio != AspectRatioOption.RATIO_4_3 ||
             mirrorHorizontal ||
             !watermarkText.isNullOrBlank() ||
-            scanDocumentBoost
+            scanDocumentBoost ||
+            (photoFormat != PhotoFormatOption.JPEG_STANDARD &&
+                photoFormat != PhotoFormatOption.RAW_DNG &&
+                photoFormat != PhotoFormatOption.RAW_PLUS_JPEG)
 
         if (!needsEdit) return@withContext rawBytes
 
@@ -315,7 +321,38 @@ object ImageProcessingPipeline {
         }
 
         val output = ByteArrayOutputStream()
-        outBitmap.compress(Bitmap.CompressFormat.JPEG, 94, output)
+        when (photoFormat) {
+            PhotoFormatOption.PNG_LOSSLESS -> {
+                outBitmap.compress(Bitmap.CompressFormat.PNG, 100, output)
+            }
+            PhotoFormatOption.WEBP_LOSSLESS -> {
+                val fmt = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    Bitmap.CompressFormat.WEBP_LOSSLESS
+                } else {
+                    @Suppress("DEPRECATION")
+                    Bitmap.CompressFormat.WEBP
+                }
+                outBitmap.compress(fmt, 100, output)
+            }
+            PhotoFormatOption.WEBP_HIGH,
+            PhotoFormatOption.HEIC_HIGH_EFFICIENCY -> {
+                val fmt = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    Bitmap.CompressFormat.WEBP_LOSSY
+                } else {
+                    @Suppress("DEPRECATION")
+                    Bitmap.CompressFormat.WEBP
+                }
+                outBitmap.compress(fmt, 92, output)
+            }
+            PhotoFormatOption.JPEG_MAX -> {
+                outBitmap.compress(Bitmap.CompressFormat.JPEG, 100, output)
+            }
+            PhotoFormatOption.JPEG_STANDARD,
+            PhotoFormatOption.RAW_DNG,
+            PhotoFormatOption.RAW_PLUS_JPEG -> {
+                outBitmap.compress(Bitmap.CompressFormat.JPEG, 94, output)
+            }
+        }
         outBitmap.recycle()
         output.toByteArray()
     }

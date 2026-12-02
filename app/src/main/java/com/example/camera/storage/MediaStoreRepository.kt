@@ -50,14 +50,28 @@ class MediaStoreRepository(private val context: Context) {
         bytes: ByteArray,
         prefix: String = "OPTIC600",
         location: Location? = null
+    ): Pair<Uri, String>? = savePhotoBytes(
+        bytes = bytes,
+        mimeType = "image/jpeg",
+        extension = "jpg",
+        prefix = prefix,
+        location = location
+    )
+
+    suspend fun savePhotoBytes(
+        bytes: ByteArray,
+        mimeType: String = "image/jpeg",
+        extension: String = "jpg",
+        prefix: String = "OPTIC600",
+        location: Location? = null
     ): Pair<Uri, String>? = withContext(Dispatchers.IO) {
-        val fileName = "${prefix}_${timestampFormatter.format(Date())}.jpg"
+        val fileName = "${prefix}_${timestampFormatter.format(Date())}.$extension"
         val resolver = context.contentResolver
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val values = ContentValues().apply {
                 put(MediaStore.Images.Media.DISPLAY_NAME, fileName)
-                put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+                put(MediaStore.Images.Media.MIME_TYPE, mimeType)
                 put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_DCIM}/Optic600")
                 put(MediaStore.Images.Media.IS_PENDING, 1)
             }
@@ -68,11 +82,14 @@ class MediaStoreRepository(private val context: Context) {
                     out.write(bytes)
                 }
                 if (location != null) {
-                    resolver.openFileDescriptor(uri, "rw")?.use { pfd ->
-                        ExifInterface(pfd.fileDescriptor).apply {
-                            setLatLongCompat(this, location)
-                            saveAttributes()
+                    try {
+                        resolver.openFileDescriptor(uri, "rw")?.use { pfd ->
+                            ExifInterface(pfd.fileDescriptor).apply {
+                                setLatLongCompat(this, location)
+                                saveAttributes()
+                            }
                         }
+                    } catch (_: Exception) {
                     }
                 }
                 values.clear()
@@ -92,15 +109,18 @@ class MediaStoreRepository(private val context: Context) {
             val file = File(dir, fileName)
             try {
                 FileOutputStream(file).use { it.write(bytes) }
-                if (location != null) {
-                    ExifInterface(file.absolutePath).apply {
-                        setLatLongCompat(this, location)
-                        saveAttributes()
+                if (location != null && mimeType == "image/jpeg") {
+                    try {
+                        ExifInterface(file.absolutePath).apply {
+                            setLatLongCompat(this, location)
+                            saveAttributes()
+                        }
+                    } catch (_: Exception) {
                     }
                 }
                 val values = ContentValues().apply {
                     put(MediaStore.Images.Media.DISPLAY_NAME, fileName)
-                    put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+                    put(MediaStore.Images.Media.MIME_TYPE, mimeType)
                     @Suppress("DEPRECATION")
                     put(MediaStore.Images.Media.DATA, file.absolutePath)
                 }
@@ -110,6 +130,14 @@ class MediaStoreRepository(private val context: Context) {
             } catch (_: Exception) {
                 null
             }
+        }
+    }
+
+    suspend fun deleteMediaUri(uri: Uri): Boolean = withContext(Dispatchers.IO) {
+        try {
+            context.contentResolver.delete(uri, null, null) > 0
+        } catch (_: Exception) {
+            false
         }
     }
 

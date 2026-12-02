@@ -8,6 +8,7 @@ import android.util.Size
 import android.view.Surface
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.ai.GeminiPhotoEnhancer
 import com.example.camera.engine.Camera2Engine
 import com.example.camera.engine.CameraEngineCallbacks
 import com.example.camera.model.AspectRatioOption
@@ -24,6 +25,7 @@ import com.example.camera.model.HighSpeedProfileConfig
 import com.example.camera.model.LensFacing
 import com.example.camera.model.MediaKind
 import com.example.camera.model.MoreSubMode
+import com.example.camera.model.PhotoFormatOption
 import com.example.camera.model.ProControlsState
 import com.example.camera.model.ProFormatOption
 import com.example.camera.model.VideoBitrateOption
@@ -63,6 +65,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     private var countdownJob: Job? = null
     private var focusHideJob: Job? = null
     private var statusClearJob: Job? = null
+    private var autoEnhanceJob: Job? = null
     private var currentDisplayRotation: Int = Surface.ROTATION_0
     private var isResumed: Boolean = false
 
@@ -101,6 +104,18 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 )
             }
             postTransientStatus("Saved ${item.kind.badge}: ${item.fileName}")
+
+            val shouldAutoEnhance = !item.isVideo &&
+                _uiState.value.isAiEnhanceEnabled &&
+                item.kind !in listOf(
+                    MediaKind.AI_EDIT,
+                    MediaKind.BURST,
+                    MediaKind.RAW_DNG,
+                    MediaKind.PANORAMA
+                )
+            if (shouldAutoEnhance) {
+                autoEnhanceCapturedPhoto(item)
+            }
         }
 
         override fun onBurstProgress(count: Int) {
@@ -161,7 +176,12 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         sensorTelemetry.eisEnabled = loadedSettings.eisEnabled
         sensorTelemetry.horizonLockEnabled = loadedSettings.horizonLockEnabled
         sensorTelemetry.cropMarginPercent = loadedSettings.eisCropMarginPercent
-        _uiState.update { it.copy(settings = loadedSettings) }
+        _uiState.update {
+            it.copy(
+                settings = loadedSettings,
+                isAiEnhanceEnabled = loadedSettings.autoAiEnhance
+            )
+        }
 
         viewModelScope.launch {
             sensorTelemetry.telemetry.collect { telemetry ->
@@ -356,7 +376,24 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun toggleAiEnhance() {
-        _uiState.update { it.copy(isAiEnhanceEnabled = !it.isAiEnhanceEnabled) }
+        val next = !_uiState.value.isAiEnhanceEnabled
+        _uiState.update { state ->
+            val updatedSettings = state.settings.copy(autoAiEnhance = next)
+            if (updatedSettings.rememberSettings) {
+                persistSettings(updatedSettings)
+            }
+            state.copy(
+                isAiEnhanceEnabled = next,
+                settings = updatedSettings
+            )
+        }
+        postTransientStatus(
+            if (next) {
+                "Auto AI Enhance ON (natural tone & color)"
+            } else {
+                "Auto AI Enhance OFF"
+            }
+        )
     }
 
     fun toggleFilmLut() {
@@ -441,16 +478,17 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
     fun cycleProFormat() {
         val cam = _uiState.value.activeCamera
-        val next = when (_uiState.value.proControls.format) {
-            ProFormatOption.JPG -> if (cam?.supportsRawDng == true) ProFormatOption.RAW else ProFormatOption.JPG
-            ProFormatOption.RAW -> ProFormatOption.RAW_JPG
-            ProFormatOption.RAW_JPG -> ProFormatOption.JPG
+        val available = ProFormatOption.entries.filter { option ->
+            when (option) {
+                ProFormatOption.RAW, ProFormatOption.RAW_JPG -> cam?.supportsRawDng == true
+                ProFormatOption.HEIC -> cam?.supportsHeicPhoto == true
+                else -> true
+            }
         }
-        if (next == ProFormatOption.JPG && cam?.supportsRawDng != true) {
-            postTransientStatus("RAW DNG unsupported on Camera ${cam?.cameraId}")
-            return
-        }
+        val currentIdx = available.indexOf(_uiState.value.proControls.format).coerceAtLeast(0)
+        val next = available[(currentIdx + 1) % available.size]
         _uiState.update { it.copy(proControls = it.proControls.copy(format = next)) }
+        postTransientStatus("Pro format: ${next.label}")
         openActiveCamera()
     }
 
@@ -504,12 +542,43 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             prev.videoFps != next.videoFps ||
             prev.videoFormat != next.videoFormat ||
             prev.videoAspectRatio != next.videoAspectRatio ||
-            prev.photoAspectRatio != next.photoAspectRatio
+            prev.photoAspectRatio != next.photoAspectRatio ||
+            prev.photoFormat != next.photoFormat
         if (needsSession) {
             openActiveCamera()
         } else {
             syncLiveEngineControls()
         }
+    }
+
+    fun setPhotoFormat(format: PhotoFormatOption) {
+        val cam = _uiState.value.activeCamera
+        when {
+            format.needsRaw && cam?.supportsRawDng != true -> {
+                postTransientStatus("RAW DNG unsupported on Camera ${cam?.cameraId ?: "0"} — JPEG fallback active")
+            }
+            format == PhotoFormatOption.HEIC_HIGH_EFFICIENCY && cam?.supportsHeicPhoto != true -> {
+                postTransientStatus("HEIC hardware stream unavailable — saving WebP high-efficiency")
+            }
+            else -> {
+                postTransientStatus("Photo format: ${format.label}")
+            }
+        }
+        updateSettings { it.copy(photoFormat = format) }
+    }
+
+    fun cyclePhotoFormat() {
+        val cam = _uiState.value.activeCamera
+        val available = PhotoFormatOption.entries.filter { opt ->
+            when {
+                opt.needsRaw -> cam?.supportsRawDng == true
+                opt == PhotoFormatOption.HEIC_HIGH_EFFICIENCY -> cam?.supportsHeicPhoto == true
+                else -> true
+            }
+        }
+        val currentIdx = available.indexOf(_uiState.value.settings.photoFormat).coerceAtLeast(0)
+        val next = available[(currentIdx + 1) % available.size]
+        setPhotoFormat(next)
     }
 
     fun setVideoResolutionAndFps(res: VideoResolutionOption, fps: VideoFpsOption) {
@@ -559,7 +628,13 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         sensorTelemetry.eisEnabled = defaults.eisEnabled
         sensorTelemetry.horizonLockEnabled = defaults.horizonLockEnabled
         sensorTelemetry.cropMarginPercent = defaults.eisCropMarginPercent
-        _uiState.update { it.copy(settings = defaults, zoomRatio = 1.0f) }
+        _uiState.update {
+            it.copy(
+                settings = defaults,
+                isAiEnhanceEnabled = defaults.autoAiEnhance,
+                zoomRatio = 1.0f
+            )
+        }
         prefs.edit().clear().apply()
         openActiveCamera()
         postTransientStatus("Settings restored to defaults")
@@ -703,6 +778,87 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    private fun autoEnhanceCapturedPhoto(originalItem: CapturedMediaItem) {
+        autoEnhanceJob?.cancel()
+        autoEnhanceJob = viewModelScope.launch {
+            _uiState.update { it.copy(processingBannerText = "Auto AI Enhancing (natural tone)...") }
+
+            val sourceBitmap = GeminiPhotoEnhancer.decodeScaledOrientedBitmap(
+                context = getApplication(),
+                uri = originalItem.uri
+            )
+            if (sourceBitmap == null) {
+                _uiState.update { it.copy(processingBannerText = null) }
+                postTransientStatus("Auto AI Enhance skipped (unsupported source format)")
+                return@launch
+            }
+
+            val result = GeminiPhotoEnhancer.editBitmapWithGemini(
+                inputBitmap = sourceBitmap,
+                prompt = GeminiPhotoEnhancer.AUTO_ENHANCE_NATURAL_PROMPT
+            )
+
+            result.onSuccess { editedBitmap ->
+                val stateSnapshot = _uiState.value
+                val outputFormat = when (stateSnapshot.settings.photoFormat) {
+                    PhotoFormatOption.RAW_DNG,
+                    PhotoFormatOption.RAW_PLUS_JPEG -> PhotoFormatOption.JPEG_MAX
+                    else -> stateSnapshot.settings.photoFormat
+                }
+                val (bytes, mimeType, ext) = GeminiPhotoEnhancer.encodeBitmap(editedBitmap, outputFormat)
+                val location = if (stateSnapshot.settings.locationTagEnabled && stateSnapshot.hasLocationPermission) {
+                    withContext(Dispatchers.IO) { storage.getLastKnownCoarseLocation() }
+                } else {
+                    null
+                }
+                val saved = storage.savePhotoBytes(
+                    bytes = bytes,
+                    mimeType = mimeType,
+                    extension = ext,
+                    prefix = "OPTIC600_AI",
+                    location = location
+                )
+
+                if (saved != null) {
+                    val (uri, fileName) = saved
+                    val keepOriginal = _uiState.value.settings.keepOriginalWithAi
+                    if (!keepOriginal) {
+                        storage.deleteMediaUri(originalItem.uri)
+                    }
+                    val aiItem = CapturedMediaItem(
+                        uri = uri,
+                        fileName = fileName,
+                        kind = MediaKind.AI_EDIT,
+                        timestampMs = System.currentTimeMillis(),
+                        metadataSummary = "Auto AI Enhance · Natural Tone & Color (${ext.uppercase()})",
+                        isVideo = false
+                    )
+                    _uiState.update { state ->
+                        val baseHistory = if (keepOriginal) {
+                            state.capturedHistory
+                        } else {
+                            state.capturedHistory.filterNot { it.uri == originalItem.uri }
+                        }
+                        state.copy(
+                            latestMedia = aiItem,
+                            capturedHistory = (listOf(aiItem) + baseHistory).take(24),
+                            processingBannerText = null
+                        )
+                    }
+                    postTransientStatus("Auto AI Enhanced: $fileName")
+                } else {
+                    _uiState.update { it.copy(processingBannerText = null) }
+                    postTransientStatus("Auto AI Enhance save failed — kept original photo")
+                }
+            }.onFailure { err ->
+                _uiState.update { it.copy(processingBannerText = null) }
+                postTransientStatus(
+                    "Auto AI Enhance unavailable: ${err.localizedMessage ?: "connection error"}"
+                )
+            }
+        }
+    }
+
     fun setAboutDialogVisible(visible: Boolean) {
         _uiState.update { it.copy(showAboutDialog = visible) }
     }
@@ -752,9 +908,11 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             .putBoolean("remember", s.rememberSettings)
             .putBoolean("auto_lens", s.autoLensSwitching)
             .putString("photo_aspect", s.photoAspectRatio.name)
+            .putString("photo_format", s.photoFormat.name)
             .putInt("focal_mm", s.focalLengthMm)
             .putBoolean("smart_capture", s.smartCapture)
             .putBoolean("recommend_filters", s.recommendFilters)
+            .putBoolean("auto_ai_enhance", s.autoAiEnhance)
             .putBoolean("keep_orig_ai", s.keepOriginalWithAi)
             .putString("vid_res", s.videoResolution.name)
             .putString("vid_fps", s.videoFps.name)
@@ -789,9 +947,13 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             photoAspectRatio = runCatching {
                 AspectRatioOption.valueOf(prefs.getString("photo_aspect", AspectRatioOption.RATIO_4_3.name)!!)
             }.getOrDefault(AspectRatioOption.RATIO_4_3),
+            photoFormat = runCatching {
+                PhotoFormatOption.valueOf(prefs.getString("photo_format", PhotoFormatOption.JPEG_STANDARD.name)!!)
+            }.getOrDefault(PhotoFormatOption.JPEG_STANDARD),
             focalLengthMm = prefs.getInt("focal_mm", 23),
             smartCapture = prefs.getBoolean("smart_capture", true),
             recommendFilters = prefs.getBoolean("recommend_filters", true),
+            autoAiEnhance = prefs.getBoolean("auto_ai_enhance", true),
             keepOriginalWithAi = prefs.getBoolean("keep_orig_ai", true),
             videoResolution = runCatching {
                 VideoResolutionOption.valueOf(prefs.getString("vid_res", VideoResolutionOption.UHD_4K.name)!!)

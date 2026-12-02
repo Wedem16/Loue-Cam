@@ -26,6 +26,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.CenterFocusWeak
 import androidx.compose.material.icons.outlined.EditNote
 import androidx.compose.material.icons.outlined.FlashAuto
@@ -73,6 +74,7 @@ import com.example.camera.model.CameraUiState
 import com.example.camera.model.FlashMode
 import com.example.camera.model.GridOverlayType
 import com.example.camera.model.MoreSubMode
+import com.example.camera.model.PhotoFormatOption
 import com.example.camera.model.VideoBitrateOption
 import com.example.camera.model.VideoFormatOption
 import com.example.camera.model.VideoFpsOption
@@ -156,8 +158,8 @@ fun HonorTopBar(
                     ) {
                         Icon(
                             imageVector = Icons.Outlined.CenterFocusWeak,
-                            contentDescription = "Smart Scene Focus",
-                            tint = if (uiState.isAiEnhanceEnabled) CrispOffWhite else MutedSlate,
+                            contentDescription = "Auto AI Enhance after capture",
+                            tint = if (uiState.isAiEnhanceEnabled) StudioAmber else MutedSlate,
                             modifier = Modifier.size(22.dp)
                         )
                     }
@@ -304,6 +306,8 @@ fun QuickControlsDrawerOverlay(
     onCycleGridlines: () -> Unit,
     onToggleLevel: () -> Unit,
     onToggleFullRes: () -> Unit,
+    onCyclePhotoFormat: () -> Unit,
+    onToggleAiEnhance: () -> Unit,
     onCycleTimer: () -> Unit,
     onOpenSettings: () -> Unit,
     onCollapse: () -> Unit,
@@ -552,6 +556,49 @@ fun QuickControlsDrawerOverlay(
                             tint = CrispOffWhite,
                             modifier = Modifier.size(24.dp)
                         )
+                    }
+                }
+
+                if (!isVideo) {
+                    Spacer(modifier = Modifier.height(16.dp))
+
+                    // Row 3: Photo Format & Auto AI Enhance
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceEvenly
+                    ) {
+                        val fmt = uiState.settings.photoFormat
+                        QuickTile(
+                            label = "Format",
+                            active = fmt != PhotoFormatOption.JPEG_STANDARD,
+                            testTag = "qd_photo_format",
+                            onClick = onCyclePhotoFormat
+                        ) {
+                            Text(
+                                text = fmt.shortLabel,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (fmt != PhotoFormatOption.JPEG_STANDARD) StudioAmber else CrispOffWhite,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1
+                            )
+                        }
+
+                        QuickTile(
+                            label = "Auto AI",
+                            active = uiState.isAiEnhanceEnabled,
+                            testTag = "qd_auto_enhance",
+                            onClick = onToggleAiEnhance
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.AutoAwesome,
+                                contentDescription = null,
+                                tint = if (uiState.isAiEnhanceEnabled) StudioAmber else CrispOffWhite,
+                                modifier = Modifier.size(24.dp)
+                            )
+                        }
+
+                        Spacer(modifier = Modifier.width(74.dp))
+                        Spacer(modifier = Modifier.width(74.dp))
                     }
                 }
 

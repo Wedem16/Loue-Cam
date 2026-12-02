@@ -31,6 +31,7 @@ import android.os.HandlerThread
 import android.util.Range
 import android.util.Size
 import android.view.Surface
+import com.example.camera.model.AspectRatioOption
 import com.example.camera.model.CameraDeviceInfo
 import com.example.camera.model.CameraFilter
 import com.example.camera.model.CameraMode
@@ -42,6 +43,7 @@ import com.example.camera.model.LensFacing
 import com.example.camera.model.MediaKind
 import com.example.camera.model.MeteringMode
 import com.example.camera.model.MoreSubMode
+import com.example.camera.model.PhotoFormatOption
 import com.example.camera.model.ProControlsState
 import com.example.camera.model.ProFormatOption
 import com.example.camera.model.VideoFormatOption
@@ -102,6 +104,7 @@ class Camera2Engine(
     private var activeVideoTarget: VideoOutputTarget? = null
     private var isRecordingVideo = false
     private var isSlowMoSession = false
+    @Volatile private var isStillReaderHeic = false
 
     private var currentCameraInfo: CameraDeviceInfo? = null
     private var currentCharacteristics: CameraCharacteristics? = null
@@ -182,14 +185,24 @@ class Camera2Engine(
         highSpeedProfile: HighSpeedProfileConfig?,
         rotation: Int
     ) {
-        val rawRequested = (mode == CameraMode.PRO && pro.format != ProFormatOption.JPG)
-        val prevRawRequested = (currentMode == CameraMode.PRO && proState.format != ProFormatOption.JPG)
+        val rawRequested = if (mode == CameraMode.PRO) {
+            pro.format == ProFormatOption.RAW || pro.format == ProFormatOption.RAW_JPG
+        } else {
+            settings.photoFormat.needsRaw
+        }
+        val prevRawRequested = if (currentMode == CameraMode.PRO) {
+            proState.format == ProFormatOption.RAW || proState.format == ProFormatOption.RAW_JPG
+        } else {
+            settingsState.photoFormat.needsRaw
+        }
         val needsReopen = currentCameraInfo?.cameraId != cameraInfo.cameraId
         val needsNewSession = needsReopen ||
             currentMode != mode ||
             currentSubMode != subMode ||
             useFullRes != fullRes ||
             rawRequested != prevRawRequested ||
+            settingsState.photoFormat != settings.photoFormat ||
+            proState.format != pro.format ||
             settingsState.videoResolution != settings.videoResolution ||
             settingsState.videoFps != settings.videoFps ||
             settingsState.videoFormat != settings.videoFormat ||
@@ -426,6 +439,21 @@ class Camera2Engine(
                     currentSubMode == MoreSubMode.MULTI_VIDEO))
     }
 
+    private fun effectivePhotoFormat(): PhotoFormatOption {
+        if (currentMode == CameraMode.PRO) {
+            return when (proState.format) {
+                ProFormatOption.JPG -> PhotoFormatOption.JPEG_STANDARD
+                ProFormatOption.JPG_MAX -> PhotoFormatOption.JPEG_MAX
+                ProFormatOption.PNG -> PhotoFormatOption.PNG_LOSSLESS
+                ProFormatOption.WEBP -> PhotoFormatOption.WEBP_HIGH
+                ProFormatOption.HEIC -> PhotoFormatOption.HEIC_HIGH_EFFICIENCY
+                ProFormatOption.RAW -> PhotoFormatOption.RAW_DNG
+                ProFormatOption.RAW_JPG -> PhotoFormatOption.RAW_PLUS_JPEG
+            }
+        }
+        return settingsState.photoFormat
+    }
+
     private fun createCaptureSession(expectedGeneration: Long = cameraGeneration) {
         if (expectedGeneration != cameraGeneration) return
         val device = cameraDevice ?: return
@@ -456,13 +484,20 @@ class Camera2Engine(
 
         isSlowMoSession = false
         val outputs = mutableListOf<Surface>(pSurface)
+        val effectiveFmt = effectivePhotoFormat()
 
         if (!isVideo) {
             val photoSize = choosePhotoOutputSize(info)
+            val useNativeHeic = effectiveFmt == PhotoFormatOption.HEIC_HIGH_EFFICIENCY &&
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+                info.supportsHeicPhoto
+            isStillReaderHeic = useNativeHeic
+            val stillFormat = if (useNativeHeic) ImageFormat.HEIC else ImageFormat.JPEG
+
             val jReader = ImageReader.newInstance(
                 photoSize.width,
                 photoSize.height,
-                ImageFormat.JPEG,
+                stillFormat,
                 6
             ).apply {
                 setOnImageAvailableListener({ reader ->
@@ -473,9 +508,7 @@ class Camera2Engine(
             jpegReader = jReader
             outputs.add(jReader.surface)
 
-            val wantsRaw = currentMode == CameraMode.PRO &&
-                proState.format != ProFormatOption.JPG &&
-                info.supportsRawDng
+            val wantsRaw = effectiveFmt.needsRaw && info.supportsRawDng
             if (wantsRaw) {
                 val rawSize = info.supportedRawSizes.firstOrNull()
                 if (rawSize != null) {
@@ -983,10 +1016,12 @@ class Camera2Engine(
         playShutterSoundIfAllowed()
         callbacks.onCaptureStarted()
 
-        val wantsRaw = currentMode == CameraMode.PRO && proState.format != ProFormatOption.JPG
+        val effectiveFmt = effectivePhotoFormat()
+        val wantsRaw = effectiveFmt.needsRaw && info.supportsRawDng
+        val rawOnly = effectiveFmt == PhotoFormatOption.RAW_DNG && wantsRaw && rawReader != null
         try {
             val stillBuilder = device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
-                if (currentMode != CameraMode.PRO || proState.format != ProFormatOption.RAW) {
+                if (!rawOnly) {
                     addTarget(jReader.surface)
                 }
                 if (wantsRaw && rawReader != null) {
@@ -994,7 +1029,13 @@ class Camera2Engine(
                 }
                 applyCommonRequestSettings(this, info, isVideo = false)
                 set(CaptureRequest.JPEG_ORIENTATION, computeJpegOrientation(info))
-                set(CaptureRequest.JPEG_QUALITY, 96.toByte())
+                set(
+                    CaptureRequest.JPEG_QUALITY,
+                    if (effectiveFmt == PhotoFormatOption.JPEG_MAX ||
+                        effectiveFmt == PhotoFormatOption.PNG_LOSSLESS ||
+                        effectiveFmt == PhotoFormatOption.WEBP_LOSSLESS
+                    ) 100.toByte() else 96.toByte()
+                )
                 if (info.hasFlash && flashMode == FlashMode.ON) {
                     set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_SINGLE)
                 }
@@ -1544,15 +1585,14 @@ class Camera2Engine(
             null
         }
         val scanDoc = currentMode == CameraMode.MORE && currentSubMode == MoreSubMode.SCAN_DOCUMENT
-        val processed = ImageProcessingPipeline.postProcessCapturedJpeg(
-            rawBytes = bytes,
-            filter = activeFilter,
-            aspectRatio = settingsState.photoAspectRatio,
-            mirrorHorizontal = mirrorFront,
-            watermarkText = watermark,
-            scanDocumentBoost = scanDoc
-        )
+        val effectiveFmt = effectivePhotoFormat()
+        val hasPixelTransform = activeFilter != CameraFilter.ORIGINAL ||
+            settingsState.photoAspectRatio != AspectRatioOption.RATIO_4_3 ||
+            mirrorFront ||
+            !watermark.isNullOrBlank() ||
+            scanDoc
 
+        val location = if (settingsState.locationTagEnabled) storage.getLastKnownCoarseLocation() else null
         val prefix = when (kind) {
             MediaKind.HDR -> "OPTIC600_HDR"
             MediaKind.NIGHT -> "OPTIC600_NIGHT"
@@ -1560,17 +1600,52 @@ class Camera2Engine(
             MediaKind.PORTRAIT -> "OPTIC600_PORTRAIT"
             else -> "OPTIC600"
         }
-        val location = if (settingsState.locationTagEnabled) storage.getLastKnownCoarseLocation() else null
-        val saved = storage.saveJpegBytes(processed, prefix = prefix, location = location)
+
+        val (finalBytes, mimeType, extension, outKind) = if (isStillReaderHeic && !hasPixelTransform) {
+            listOf(bytes, "image/heic", "heic", MediaKind.HEIC)
+        } else {
+            val processed = ImageProcessingPipeline.postProcessCapturedJpeg(
+                rawBytes = bytes,
+                filter = activeFilter,
+                aspectRatio = settingsState.photoAspectRatio,
+                mirrorHorizontal = mirrorFront,
+                watermarkText = watermark,
+                scanDocumentBoost = scanDoc,
+                photoFormat = effectiveFmt
+            )
+            val resolvedFmt = if (effectiveFmt == PhotoFormatOption.HEIC_HIGH_EFFICIENCY) {
+                PhotoFormatOption.WEBP_HIGH
+            } else if (effectiveFmt == PhotoFormatOption.RAW_DNG || effectiveFmt == PhotoFormatOption.RAW_PLUS_JPEG) {
+                PhotoFormatOption.JPEG_STANDARD
+            } else {
+                effectiveFmt
+            }
+            val resolvedKind = when {
+                kind == MediaKind.HDR || kind == MediaKind.NIGHT || kind == MediaKind.BURST || kind == MediaKind.PORTRAIT -> kind
+                resolvedFmt == PhotoFormatOption.PNG_LOSSLESS -> MediaKind.PNG
+                resolvedFmt == PhotoFormatOption.WEBP_LOSSLESS || resolvedFmt == PhotoFormatOption.WEBP_HIGH -> MediaKind.WEBP
+                else -> MediaKind.JPEG
+            }
+            listOf(processed, resolvedFmt.mimeType, resolvedFmt.extension, resolvedKind)
+        }
+
+        @Suppress("UNCHECKED_CAST")
+        val saved = storage.savePhotoBytes(
+            bytes = finalBytes as ByteArray,
+            mimeType = mimeType as String,
+            extension = extension as String,
+            prefix = prefix,
+            location = location
+        )
         if (saved != null) {
             val resLabel = choosePhotoOutputSize(info).let { "${it.width}×${it.height}" }
             callbacks.onMediaSaved(
                 CapturedMediaItem(
                     uri = saved.first,
                     fileName = saved.second,
-                    kind = kind,
+                    kind = outKind as MediaKind,
                     timestampMs = System.currentTimeMillis(),
-                    metadataSummary = "$resLabel · ${info?.lensTitle ?: "Camera2"}"
+                    metadataSummary = "$resLabel · ${effectiveFmt.shortLabel} · ${info?.lensTitle ?: "Camera2"}"
                 )
             )
         }
