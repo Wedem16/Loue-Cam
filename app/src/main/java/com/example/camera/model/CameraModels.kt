@@ -361,6 +361,7 @@ data class CameraDeviceInfo(
 }
 
 data class ProControlsState(
+    val isVideoMode: Boolean = false,
     val meteringMode: MeteringMode = MeteringMode.MATRIX,
     val iso: Int = 200,
     val shutterTimeNs: Long = 20_000_000L, // 1/50s

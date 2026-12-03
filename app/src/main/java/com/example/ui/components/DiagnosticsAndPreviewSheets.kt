@@ -194,12 +194,28 @@ fun QuickPreviewSheet(
     var selectedItem by remember(uiState.latestMedia) { mutableStateOf(uiState.latestMedia) }
     var pickedExternalUri by remember { mutableStateOf<Uri?>(null) }
 
+    val handlePickedUri: (Uri?) -> Unit = { uri ->
+        if (uri != null) {
+            runCatching {
+                context.contentResolver.takePersistableUriPermission(
+                    uri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION
+                )
+            }
+            pickedExternalUri = uri
+        }
+    }
+
+    val fallbackPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.GetContent()
+    ) { uri ->
+        handlePickedUri(uri)
+    }
+
     val photoPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia()
     ) { uri ->
-        if (uri != null) {
-            pickedExternalUri = uri
-        }
+        handlePickedUri(uri)
     }
 
     ModalBottomSheet(
@@ -235,7 +251,16 @@ fun QuickPreviewSheet(
             }
 
             val previewUri = pickedExternalUri ?: selectedItem?.uri
-            val isVideoPreview = pickedExternalUri == null && selectedItem?.isVideo == true
+            val pickedMimeType = remember(pickedExternalUri) {
+                pickedExternalUri?.let { uri ->
+                    runCatching { context.contentResolver.getType(uri) }.getOrNull()
+                }
+            }
+            val isVideoPreview = if (pickedExternalUri != null) {
+                pickedMimeType?.startsWith("video/") == true
+            } else {
+                selectedItem?.isVideo == true
+            }
 
             Box(
                 modifier = Modifier
@@ -259,7 +284,7 @@ fun QuickPreviewSheet(
                                 modifier = Modifier.size(48.dp)
                             )
                             Text(
-                                text = selectedItem?.fileName ?: "Video Ready",
+                                text = if (pickedExternalUri != null) "Video Selected" else (selectedItem?.fileName ?: "Video Ready"),
                                 style = MaterialTheme.typography.labelMedium,
                                 color = CrispOffWhite
                             )
@@ -347,9 +372,13 @@ fun QuickPreviewSheet(
             ) {
                 OutlinedButton(
                     onClick = {
-                        photoPickerLauncher.launch(
-                            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)
-                        )
+                        try {
+                            photoPickerLauncher.launch(
+                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)
+                            )
+                        } catch (_: android.content.ActivityNotFoundException) {
+                            fallbackPickerLauncher.launch("image/*")
+                        }
                     },
                     modifier = Modifier
                         .weight(1f)
@@ -391,7 +420,7 @@ fun QuickPreviewSheet(
                     Button(
                         onClick = {
                             val shareIntent = Intent(Intent.ACTION_SEND).apply {
-                                type = if (isVideoPreview) "video/mp4" else "image/*"
+                                type = pickedMimeType ?: if (isVideoPreview) "video/mp4" else "image/*"
                                 putExtra(Intent.EXTRA_STREAM, previewUri)
                                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                             }

@@ -11,11 +11,14 @@ import android.os.Build
 import android.util.Log
 import com.example.camera.model.PhotoFormatOption
 import com.google.firebase.Firebase
+import com.google.firebase.FirebaseApp
 import com.google.firebase.ai.GenerativeModel
 import com.google.firebase.ai.ai
 import com.google.firebase.ai.type.ImagePart
 import com.google.firebase.ai.type.QuotaExceededException
+import com.google.firebase.ai.type.RequestTimeoutException
 import com.google.firebase.ai.type.ResponseModality
+import com.google.firebase.ai.type.ServerException
 import com.google.firebase.ai.type.content
 import com.google.firebase.ai.type.generationConfig
 import kotlinx.coroutines.CancellationException
@@ -23,7 +26,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
+import java.io.InputStream
 import kotlin.math.max
 
 object GeminiPhotoEnhancer {
@@ -31,30 +36,67 @@ object GeminiPhotoEnhancer {
     private const val TAG = "GeminiPhotoEnhancer"
     const val MAX_INPUT_EDGE_PX = 1536
     const val DEFAULT_TIMEOUT_MS = 60_000L
+    private const val MAX_IN_MEMORY_STREAM_BYTES = 32 * 1024 * 1024
 
     const val AUTO_ENHANCE_NATURAL_PROMPT =
         "Subtly and naturally enhance this photograph: balance exposure, gently lift deep shadows without blowing highlights, and refine true-to-life color fidelity. Do NOT oversharpen edges, do NOT create HDR halos or crunchiness, and do NOT oversaturate colors. Preserve soft filmic micro-contrast, natural textures, and authentic skin tones."
 
-    // Lazy initialization per Firebase AI Logic contract so Firebase.ai is only evaluated after App Check setup.
-    private val imageEditModel: GenerativeModel by lazy {
-        Firebase.ai.generativeModel(
-            modelName = "gemini-nano-banana-2.1",
-            generationConfig = generationConfig {
-                responseModalities = listOf(ResponseModality.IMAGE)
+    private val modelLock = Any()
+
+    @Volatile
+    private var cachedAppKey: String? = null
+
+    @Volatile
+    private var cachedModel: GenerativeModel? = null
+
+    private fun getImageEditModel(context: Context): GenerativeModel {
+        val app: FirebaseApp = ensureFirebaseAppInitialized(context)
+        val appKey = app.persistenceKey
+        val existing = cachedModel
+        if (existing != null && cachedAppKey == appKey) {
+            return existing
+        }
+        return synchronized(modelLock) {
+            val current = cachedModel
+            if (current != null && cachedAppKey == appKey) {
+                current
+            } else {
+                Firebase.ai(app = app).generativeModel(
+                    modelName = "gemini-nano-banana-2.1",
+                    generationConfig = generationConfig {
+                        responseModalities = listOf(ResponseModality.IMAGE)
+                    }
+                ).also { created ->
+                    cachedAppKey = appKey
+                    cachedModel = created
+                }
             }
-        )
+        }
     }
 
     suspend fun editBitmapWithGemini(
+        context: Context,
         inputBitmap: Bitmap,
         prompt: String,
         timeoutMs: Long = DEFAULT_TIMEOUT_MS
     ): Result<Bitmap> {
+        if (inputBitmap.isRecycled) {
+            return Result.failure(IllegalStateException("Selected photo is no longer available in memory. Please re-select the photo."))
+        }
+        if (prompt.isBlank()) {
+            return Result.failure(IllegalArgumentException("Enter a prompt describing how to edit the photo."))
+        }
+
         return try {
+            val model = getImageEditModel(context)
+            val normalizedInput = withContext(Dispatchers.Default) {
+                prepareBitmapForInference(inputBitmap)
+            }
+
             val response = withTimeout(timeoutMs) {
-                imageEditModel.generateContent(
+                model.generateContent(
                     content {
-                        image(inputBitmap)
+                        image(normalizedInput)
                         text(prompt)
                     }
                 )
@@ -74,11 +116,21 @@ object GeminiPhotoEnhancer {
         } catch (_: TimeoutCancellationException) {
             Log.e(TAG, "Gemini photo edit timed out")
             Result.failure(IllegalStateException("Photo editing timed out after ${timeoutMs / 1000} seconds."))
+        } catch (_: RequestTimeoutException) {
+            Log.e(TAG, "Gemini request timed out on server")
+            Result.failure(IllegalStateException("Gemini request timed out. Please try again."))
         } catch (e: QuotaExceededException) {
             Log.e(TAG, "Gemini quota exceeded", e)
             Result.failure(
                 IllegalStateException(
                     "Quota exceeded. Gemini image editing requires an active Firebase Blaze plan or available quota."
+                )
+            )
+        } catch (e: ServerException) {
+            Log.e(TAG, "Gemini server/App Check error", e)
+            Result.failure(
+                IllegalStateException(
+                    e.localizedMessage ?: "Gemini service rejected the request. Check App Check and network connectivity."
                 )
             )
         } catch (e: CancellationException) {
@@ -87,6 +139,13 @@ object GeminiPhotoEnhancer {
             Log.e(TAG, "Gemini photo edit failed", e)
             Result.failure(IllegalStateException(e.localizedMessage ?: "AI photo editing failed."))
         }
+    }
+
+    private fun prepareBitmapForInference(bitmap: Bitmap): Bitmap {
+        val scaled = scaleDownIfNeeded(bitmap, MAX_INPUT_EDGE_PX, recycleSource = false)
+        val isSoftwareArgb = scaled.config == Bitmap.Config.ARGB_8888
+        if (isSoftwareArgb) return scaled
+        return scaled.copy(Bitmap.Config.ARGB_8888, false) ?: scaled
     }
 
     suspend fun encodeBitmap(
@@ -139,36 +198,15 @@ object GeminiPhotoEnhancer {
         maxEdgePx: Int = MAX_INPUT_EDGE_PX
     ): Bitmap? = withContext(Dispatchers.IO) {
         val resolver = context.contentResolver
-        try {
-            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            resolver.openInputStream(uri)?.use { stream ->
-                BitmapFactory.decodeStream(stream, null, bounds)
-            }
 
-            if (bounds.outWidth > 0 && bounds.outHeight > 0) {
-                val sampleSize = calculateInSampleSize(
-                    bounds.outWidth,
-                    bounds.outHeight,
-                    maxEdgePx
-                )
-                val decodeOpts = BitmapFactory.Options().apply {
-                    inSampleSize = sampleSize
-                    inPreferredConfig = Bitmap.Config.ARGB_8888
-                }
-                val rawBitmap = resolver.openInputStream(uri)?.use { stream ->
-                    BitmapFactory.decodeStream(stream, null, decodeOpts)
-                }
-                if (rawBitmap != null) {
-                    val oriented = applyExifOrientation(context, uri, rawBitmap)
-                    return@withContext scaleDownIfNeeded(oriented, maxEdgePx)
-                }
-            }
-
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+        // Prefer ImageDecoder on API 28+ because it handles Photo Picker URIs in a single open,
+        // applies EXIF orientation automatically, and natively supports HEIC/JPEG/PNG/WebP.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            try {
                 val source = ImageDecoder.createSource(resolver, uri)
                 val decoded = ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
                     val maxDim = max(info.size.width, info.size.height)
-                    if (maxDim > maxEdgePx) {
+                    if (maxDim > maxEdgePx && maxDim > 0) {
                         val ratio = maxEdgePx.toFloat() / maxDim.toFloat()
                         decoder.setTargetSize(
                             (info.size.width * ratio).toInt().coerceAtLeast(1),
@@ -177,7 +215,63 @@ object GeminiPhotoEnhancer {
                     }
                     decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
                 }
-                return@withContext decoded
+                val softwareArgb = if (decoded.config != Bitmap.Config.ARGB_8888) {
+                    val copied = decoded.copy(Bitmap.Config.ARGB_8888, false)
+                    if (copied != null && copied !== decoded) {
+                        decoded.recycle()
+                    }
+                    copied ?: decoded
+                } else {
+                    decoded
+                }
+                return@withContext scaleDownIfNeeded(softwareArgb, maxEdgePx, recycleSource = true)
+            } catch (e: Exception) {
+                Log.w(TAG, "ImageDecoder failed for $uri, falling back to BitmapFactory", e)
+            }
+        }
+
+        // Single-read byte buffer fallback so providers supporting only one stream open work reliably.
+        try {
+            val bytes = resolver.openInputStream(uri)?.use { stream ->
+                readStreamWithLimit(stream, MAX_IN_MEMORY_STREAM_BYTES)
+            }
+            if (bytes != null) {
+                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+                if (bounds.outWidth > 0 && bounds.outHeight > 0) {
+                    val sampleSize = calculateInSampleSize(bounds.outWidth, bounds.outHeight, maxEdgePx)
+                    val decodeOpts = BitmapFactory.Options().apply {
+                        inSampleSize = sampleSize
+                        inPreferredConfig = Bitmap.Config.ARGB_8888
+                    }
+                    val rawBitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, decodeOpts)
+                    if (rawBitmap != null) {
+                        val oriented = applyExifOrientation(ByteArrayInputStream(bytes), rawBitmap)
+                        return@withContext scaleDownIfNeeded(oriented, maxEdgePx, recycleSource = true)
+                    }
+                }
+            }
+
+            // Large stream (> 32 MB) fallback
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            resolver.openInputStream(uri)?.use { stream ->
+                BitmapFactory.decodeStream(stream, null, bounds)
+            }
+            if (bounds.outWidth > 0 && bounds.outHeight > 0) {
+                val sampleSize = calculateInSampleSize(bounds.outWidth, bounds.outHeight, maxEdgePx)
+                val decodeOpts = BitmapFactory.Options().apply {
+                    inSampleSize = sampleSize
+                    inPreferredConfig = Bitmap.Config.ARGB_8888
+                }
+                val rawBitmap = resolver.openInputStream(uri)?.use { stream ->
+                    BitmapFactory.decodeStream(stream, null, decodeOpts)
+                }
+                if (rawBitmap != null) {
+                    val oriented = resolver.openInputStream(uri)?.use { exifStream ->
+                        applyExifOrientation(exifStream, rawBitmap)
+                    } ?: rawBitmap
+                    return@withContext scaleDownIfNeeded(oriented, maxEdgePx, recycleSource = true)
+                }
             }
             null
         } catch (e: Exception) {
@@ -186,7 +280,11 @@ object GeminiPhotoEnhancer {
         }
     }
 
-    fun scaleDownIfNeeded(bitmap: Bitmap, maxEdge: Int): Bitmap {
+    fun scaleDownIfNeeded(
+        bitmap: Bitmap,
+        maxEdge: Int,
+        recycleSource: Boolean = false
+    ): Bitmap {
         val w = bitmap.width
         val h = bitmap.height
         val longest = max(w, h)
@@ -195,21 +293,34 @@ object GeminiPhotoEnhancer {
         val targetW = (w * scale).toInt().coerceAtLeast(1)
         val targetH = (h * scale).toInt().coerceAtLeast(1)
         val scaled = Bitmap.createScaledBitmap(bitmap, targetW, targetH, true)
-        if (scaled !== bitmap) {
+        if (recycleSource && scaled !== bitmap) {
             bitmap.recycle()
         }
         return scaled
     }
 
-    private fun applyExifOrientation(context: Context, uri: Uri, bitmap: Bitmap): Bitmap {
-        val resolver = context.contentResolver
+    private fun readStreamWithLimit(stream: InputStream, maxBytes: Int): ByteArray? {
+        val buffer = ByteArray(16 * 1024)
+        val out = ByteArrayOutputStream()
+        var total = 0
+        while (true) {
+            val read = stream.read(buffer)
+            if (read == -1) break
+            total += read
+            if (total > maxBytes) {
+                return null
+            }
+            out.write(buffer, 0, read)
+        }
+        return out.toByteArray()
+    }
+
+    private fun applyExifOrientation(stream: InputStream, bitmap: Bitmap): Bitmap {
         val orientation = try {
-            resolver.openInputStream(uri)?.use { stream ->
-                ExifInterface(stream).getAttributeInt(
-                    ExifInterface.TAG_ORIENTATION,
-                    ExifInterface.ORIENTATION_NORMAL
-                )
-            } ?: ExifInterface.ORIENTATION_NORMAL
+            ExifInterface(stream).getAttributeInt(
+                ExifInterface.TAG_ORIENTATION,
+                ExifInterface.ORIENTATION_NORMAL
+            )
         } catch (_: Exception) {
             ExifInterface.ORIENTATION_NORMAL
         }

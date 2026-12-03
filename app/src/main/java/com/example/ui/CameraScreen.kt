@@ -266,7 +266,7 @@ fun CameraScreen(
                             onShutterClick = viewModel::onShutterClick,
                             onShutterLongPress = viewModel::onShutterLongPressBurst,
                             onSwitchFacing = viewModel::switchCameraFacing,
-                            onQuickSwitchVideo = { viewModel.selectMode(CameraMode.VIDEO) },
+                            onToggleProVideo = { viewModel.toggleProVideoMode() },
                             onOpenQuickPreview = { viewModel.setQuickPreviewSheetVisible(true) }
                         )
                     }
@@ -310,7 +310,7 @@ fun CameraScreen(
                         onShutterClick = viewModel::onShutterClick,
                         onShutterLongPress = viewModel::onShutterLongPressBurst,
                         onSwitchFacing = viewModel::switchCameraFacing,
-                        onQuickSwitchVideo = { viewModel.selectMode(CameraMode.VIDEO) },
+                        onToggleProVideo = { viewModel.toggleProVideoMode() },
                         onOpenQuickPreview = { viewModel.setQuickPreviewSheetVisible(true) }
                     )
                 }
@@ -437,6 +437,7 @@ private fun CameraViewfinderArea(
 ) {
     val isMoreGrid = uiState.activeMode == CameraMode.MORE && uiState.activeMoreSubMode == MoreSubMode.NONE
     val isVideo = uiState.activeMode == CameraMode.VIDEO ||
+        (uiState.activeMode == CameraMode.PRO && uiState.proControls.isVideoMode) ||
         (uiState.activeMode == CameraMode.MORE &&
             (uiState.activeMoreSubMode == MoreSubMode.SLOW_MO ||
                 uiState.activeMoreSubMode == MoreSubMode.TIME_LAPSE))
@@ -445,6 +446,7 @@ private fun CameraViewfinderArea(
     val sensorOrientationDeg = uiState.activeCamera?.sensorOrientationDeg ?: 90
     val latestPreviewSize by rememberUpdatedState(previewSize)
     val latestSensorOrientation by rememberUpdatedState(sensorOrientationDeg)
+    val latestZoomRatio by rememberUpdatedState(uiState.zoomRatio)
 
     val liveFilterEffect = remember(uiState.activeFilter) {
         if (uiState.activeFilter != CameraFilter.ORIGINAL && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -465,7 +467,7 @@ private fun CameraViewfinderArea(
                 if (!isMoreGrid) {
                     detectTransformGestures { _, _, zoom, _ ->
                         if (zoom != 1f) {
-                            viewModel.updateZoomRatio(uiState.zoomRatio * zoom)
+                            viewModel.updateZoomRatio(latestZoomRatio * zoom)
                         }
                     }
                 }
@@ -482,11 +484,18 @@ private fun CameraViewfinderArea(
             .testTag("camera_viewfinder_box"),
         contentAlignment = Alignment.Center
     ) {
-        val eisScale = if (uiState.settings.eisEnabled) {
+        val hwMaxZoom = uiState.activeCamera?.zoomRatioRange?.endInclusive ?: 8f
+        val residualZoomScale = if (uiState.zoomRatio > hwMaxZoom) {
+            (uiState.zoomRatio / hwMaxZoom).coerceIn(1f, 30f)
+        } else {
+            1f
+        }
+        val eisScale = if (uiState.settings.eisEnabled && uiState.zoomRatio >= 0.95f) {
             1f + (uiState.settings.eisCropMarginPercent / 100f) * 0.65f
         } else {
             1f
         }
+        val previewScale = eisScale * residualZoomScale
 
         BoxWithConstraints(
             modifier = Modifier.fillMaxSize(),
@@ -582,8 +591,8 @@ private fun CameraViewfinderArea(
                     modifier = Modifier
                         .fillMaxSize()
                         .graphicsLayer {
-                            scaleX = eisScale
-                            scaleY = eisScale
+                            scaleX = previewScale
+                            scaleY = previewScale
                             translationX = uiState.telemetry.eisOffsetX * size.width
                             translationY = uiState.telemetry.eisOffsetY * size.height
                             rotationZ = uiState.telemetry.horizonCompensationDeg
@@ -670,6 +679,7 @@ private fun CameraViewfinderArea(
                 uiState = uiState,
                 onSelectParam = viewModel::setSelectedProParamIndex,
                 onUpdatePro = viewModel::updateProControls,
+                onToggleProVideo = { isVid -> viewModel.toggleProVideoMode(isVid) },
                 onResetPro = viewModel::resetProControls,
                 onOpenDiagnostics = { viewModel.setDiagnosticsSheetVisible(true) }
             )

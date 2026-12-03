@@ -410,7 +410,7 @@ class CameraCapabilityProber(private val context: Context) {
         if (rearIndex == 0) return "1x"
         val fl = focalLengthMm ?: return "L${rearIndex + 1}"
         return when {
-            fl < 2.8f -> "0.6"
+            fl < 2.8f -> "0.7"
             fl > 8.0f -> "4"
             else -> "${((fl / 5.0f) * 10f).roundToInt() / 10f}"
         }

@@ -203,6 +203,7 @@ class Camera2Engine(
             rawRequested != prevRawRequested ||
             settingsState.photoFormat != settings.photoFormat ||
             proState.format != pro.format ||
+            proState.isVideoMode != pro.isVideoMode ||
             settingsState.videoResolution != settings.videoResolution ||
             settingsState.videoFps != settings.videoFps ||
             settingsState.videoFormat != settings.videoFormat ||
@@ -433,6 +434,7 @@ class Camera2Engine(
 
     private fun isVideoCategory(): Boolean {
         return currentMode == CameraMode.VIDEO ||
+            (currentMode == CameraMode.PRO && proState.isVideoMode) ||
             (currentMode == CameraMode.MORE &&
                 (currentSubMode == MoreSubMode.SLOW_MO ||
                     currentSubMode == MoreSubMode.TIME_LAPSE ||
@@ -925,12 +927,21 @@ class Camera2Engine(
         applyZoomToBuilder(builder, info, effectiveZoom)
     }
 
+    private fun computeHardwareAndResidualZoom(info: CameraDeviceInfo, requestedZoom: Float): Pair<Float, Float> {
+        val maxUserZoom = if (info.facing == LensFacing.REAR) 30.0f else maxOf(8.0f, info.zoomRatioRange.endInclusive)
+        val minUserZoom = if (info.facing == LensFacing.REAR) 0.7f else 1.0f
+        val userZoom = requestedZoom.coerceIn(minUserZoom, maxUserZoom)
+        val hwZoom = userZoom.coerceIn(info.zoomRatioRange.start, info.zoomRatioRange.endInclusive)
+        val residual = if (userZoom > hwZoom) (userZoom / hwZoom).coerceIn(1.0f, 30.0f) else 1.0f
+        return hwZoom to residual
+    }
+
     private fun applyZoomToBuilder(
         builder: CaptureRequest.Builder,
         info: CameraDeviceInfo,
         zoom: Float
     ) {
-        val clamped = zoom.coerceIn(info.zoomRatioRange.start, info.zoomRatioRange.endInclusive)
+        val (clamped, _) = computeHardwareAndResidualZoom(info, zoom)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             builder.set(CaptureRequest.CONTROL_ZOOM_RATIO, clamped)
         } else {
@@ -1371,10 +1382,11 @@ class Camera2Engine(
                     settingsState.videoFormat == VideoFormatOption.DOLBY_VISION_HDR -> MediaKind.DOLBY_HDR_VIDEO
                     else -> MediaKind.VIDEO
                 }
+                val modeTag = if (currentMode == CameraMode.PRO && proState.isVideoMode) "PRO · " else ""
                 val meta = if (isSlowMoSession) {
                     activeHighSpeedProfile?.label ?: "Slow-Mo"
                 } else {
-                    "${settingsState.videoResolution.shortLabel} · ${settingsState.videoFps.fps}fps · ${settingsState.videoFormat.shortLabel} · ${settingsState.videoBitrate.shortLabel}"
+                    "${modeTag}${settingsState.videoResolution.shortLabel} · ${settingsState.videoFps.fps}fps · ${settingsState.videoFormat.shortLabel} · ${settingsState.videoBitrate.shortLabel}"
                 }
                 callbacks.onMediaSaved(
                     CapturedMediaItem(
@@ -1586,11 +1598,13 @@ class Camera2Engine(
         }
         val scanDoc = currentMode == CameraMode.MORE && currentSubMode == MoreSubMode.SCAN_DOCUMENT
         val effectiveFmt = effectivePhotoFormat()
+        val (_, residualZoom) = if (info != null) computeHardwareAndResidualZoom(info, zoomRatio) else (1f to 1f)
         val hasPixelTransform = activeFilter != CameraFilter.ORIGINAL ||
             settingsState.photoAspectRatio != AspectRatioOption.RATIO_4_3 ||
             mirrorFront ||
             !watermark.isNullOrBlank() ||
-            scanDoc
+            scanDoc ||
+            residualZoom > 1.02f
 
         val location = if (settingsState.locationTagEnabled) storage.getLastKnownCoarseLocation() else null
         val prefix = when (kind) {
@@ -1611,7 +1625,8 @@ class Camera2Engine(
                 mirrorHorizontal = mirrorFront,
                 watermarkText = watermark,
                 scanDocumentBoost = scanDoc,
-                photoFormat = effectiveFmt
+                photoFormat = effectiveFmt,
+                digitalZoomScale = residualZoom
             )
             val resolvedFmt = if (effectiveFmt == PhotoFormatOption.HEIC_HIGH_EFFICIENCY) {
                 PhotoFormatOption.WEBP_HIGH

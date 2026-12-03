@@ -45,6 +45,7 @@ import com.example.ui.theme.CrispOffWhite
 import com.example.ui.theme.DeepAmberContainer
 import com.example.ui.theme.GraphiteSurface
 import com.example.ui.theme.MutedSlate
+import com.example.ui.theme.RecordCrimson
 import com.example.ui.theme.SlateBorder
 import com.example.ui.theme.StudioAmber
 import kotlin.math.exp
@@ -56,6 +57,7 @@ fun ProModeOverlay(
     uiState: CameraUiState,
     onSelectParam: (Int) -> Unit,
     onUpdatePro: ((ProControlsState) -> ProControlsState) -> Unit,
+    onToggleProVideo: (Boolean) -> Unit,
     onResetPro: () -> Unit,
     onOpenDiagnostics: () -> Unit,
     modifier: Modifier = Modifier
@@ -72,6 +74,36 @@ fun ProModeOverlay(
                     .align(Alignment.TopStart)
                     .padding(14.dp)
                     .testTag("pro_histogram_widget")
+            )
+        }
+
+        // Top-center Pro Photo / Pro Video mode toggle
+        Row(
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .padding(top = 10.dp)
+                .clip(RoundedCornerShape(22.dp))
+                .background(Color(0x9E1C1C1F))
+                .border(1.dp, SlateBorder, RoundedCornerShape(22.dp))
+                .padding(3.dp),
+            horizontalArrangement = Arrangement.spacedBy(2.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            ProSubModePill(
+                label = "PHOTO",
+                selected = !pro.isVideoMode,
+                accentColor = StudioAmber,
+                enabled = !uiState.isRecording,
+                testTag = "pro_submode_photo",
+                onClick = { onToggleProVideo(false) }
+            )
+            ProSubModePill(
+                label = "VIDEO",
+                selected = pro.isVideoMode,
+                accentColor = RecordCrimson,
+                enabled = !uiState.isRecording,
+                testTag = "pro_submode_video",
+                onClick = { onToggleProVideo(true) }
             )
         }
 
@@ -390,6 +422,39 @@ private fun ProActiveSliderStrip(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun ProSubModePill(
+    label: String,
+    selected: Boolean,
+    accentColor: Color,
+    enabled: Boolean,
+    testTag: String,
+    onClick: () -> Unit
+) {
+    Box(
+        modifier = Modifier
+            .defaultMinSize(minWidth = 68.dp, minHeight = 42.dp)
+            .clip(RoundedCornerShape(18.dp))
+            .background(if (selected) accentColor else Color.Transparent)
+            .clickable(enabled = enabled, onClick = onClick)
+            .padding(horizontal = 14.dp, vertical = 6.dp)
+            .testTag(testTag),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelMedium,
+            color = if (selected) {
+                if (accentColor == RecordCrimson) CrispOffWhite else Color.Black
+            } else {
+                CrispOffWhite.copy(alpha = 0.8f)
+            },
+            fontWeight = FontWeight.SemiBold,
+            fontSize = 11.5.sp
+        )
     }
 }
 

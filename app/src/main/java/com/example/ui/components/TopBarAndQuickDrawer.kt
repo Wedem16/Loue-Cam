@@ -108,6 +108,7 @@ fun HonorTopBar(
     val activeCam = uiState.activeCamera
     val isMoreGrid = uiState.activeMode == CameraMode.MORE && uiState.activeMoreSubMode == MoreSubMode.NONE
     val isVideo = uiState.activeMode == CameraMode.VIDEO ||
+        (uiState.activeMode == CameraMode.PRO && uiState.proControls.isVideoMode) ||
         (uiState.activeMode == CameraMode.MORE &&
             (uiState.activeMoreSubMode == MoreSubMode.SLOW_MO ||
                 uiState.activeMoreSubMode == MoreSubMode.TIME_LAPSE ||
@@ -314,6 +315,7 @@ fun QuickControlsDrawerOverlay(
     modifier: Modifier = Modifier
 ) {
     val isVideo = uiState.activeMode == CameraMode.VIDEO ||
+        (uiState.activeMode == CameraMode.PRO && uiState.proControls.isVideoMode) ||
         (uiState.activeMode == CameraMode.MORE &&
             (uiState.activeMoreSubMode == MoreSubMode.SLOW_MO ||
                 uiState.activeMoreSubMode == MoreSubMode.TIME_LAPSE))

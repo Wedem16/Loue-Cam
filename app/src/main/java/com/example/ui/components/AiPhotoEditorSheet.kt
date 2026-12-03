@@ -1,5 +1,6 @@
 package com.example.ui.components
 
+import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.graphics.Bitmap
 import android.net.Uri
@@ -116,11 +117,37 @@ fun AiPhotoEditorSheet(
         }
     }
 
+    val handlePickedUri: (Uri?) -> Unit = { uri ->
+        if (uri != null) {
+            runCatching {
+                context.contentResolver.takePersistableUriPermission(
+                    uri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION
+                )
+            }
+            editorViewModel.loadImageUri(uri, forceReload = true)
+        }
+    }
+
+    val fallbackGetContentLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.GetContent()
+    ) { uri ->
+        handlePickedUri(uri)
+    }
+
     val photoPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia()
     ) { uri ->
-        if (uri != null) {
-            editorViewModel.loadImageUri(uri)
+        handlePickedUri(uri)
+    }
+
+    val launchPhotoPicker: () -> Unit = {
+        try {
+            photoPickerLauncher.launch(
+                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+            )
+        } catch (_: ActivityNotFoundException) {
+            fallbackGetContentLauncher.launch("image/*")
         }
     }
 
@@ -185,11 +212,7 @@ fun AiPhotoEditorSheet(
                 }
 
                 OutlinedButton(
-                    onClick = {
-                        photoPickerLauncher.launch(
-                            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
-                        )
-                    },
+                    onClick = launchPhotoPicker,
                     modifier = Modifier
                         .defaultMinSize(minHeight = 48.dp)
                         .testTag("ai_editor_pick_photo_button")
@@ -272,10 +295,11 @@ fun AiPhotoEditorSheet(
                                 .background(Color(0xB310151B))
                                 .padding(horizontal = 8.dp, vertical = 4.dp)
                         ) {
+                            val dimLabel = "${displayedBitmap.width}×${displayedBitmap.height}"
                             val badgeText = when {
-                                successState == null -> "ORIGINAL"
+                                successState == null -> "ORIGINAL · $dimLabel"
                                 state.showOriginalPreview || isHoldingCompare -> "ORIGINAL (HOLD/PEEK)"
-                                else -> "AI EDITED"
+                                else -> "AI EDITED · $dimLabel"
                             }
                             Text(
                                 text = badgeText,
@@ -293,11 +317,7 @@ fun AiPhotoEditorSheet(
                     else -> {
                         Column(
                             modifier = Modifier
-                                .clickable {
-                                    photoPickerLauncher.launch(
-                                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
-                                    )
-                                }
+                                .clickable(onClick = launchPhotoPicker)
                                 .padding(20.dp),
                             horizontalAlignment = Alignment.CenterHorizontally,
                             verticalArrangement = Arrangement.spacedBy(8.dp)

@@ -35,9 +35,12 @@ class AiPhotoEditorViewModel(application: Application) : AndroidViewModel(applic
     val state: StateFlow<AiPhotoEditorState> = _state.asStateFlow()
 
     private var activeEditJob: Job? = null
+    private var activeLoadJob: Job? = null
 
-    fun loadImageUri(uri: Uri?) {
+    fun loadImageUri(uri: Uri?, forceReload: Boolean = false) {
         if (uri == null) {
+            activeEditJob?.cancel()
+            activeLoadJob?.cancel()
             _state.update {
                 it.copy(
                     sourceUri = null,
@@ -50,13 +53,16 @@ class AiPhotoEditorViewModel(application: Application) : AndroidViewModel(applic
             }
             return
         }
-        if (uri == _state.value.sourceUri && _state.value.sourceBitmap != null) {
+        if (!forceReload && uri == _state.value.sourceUri && _state.value.sourceBitmap != null) {
             return
         }
 
+        activeEditJob?.cancel()
+        activeLoadJob?.cancel()
         _state.update {
             it.copy(
                 sourceUri = uri,
+                sourceBitmap = if (uri == it.sourceUri) it.sourceBitmap else null,
                 isLoadingSource = true,
                 status = AiEditStatus.Idle,
                 showOriginalPreview = false,
@@ -64,8 +70,9 @@ class AiPhotoEditorViewModel(application: Application) : AndroidViewModel(applic
             )
         }
 
-        viewModelScope.launch {
+        activeLoadJob = viewModelScope.launch {
             val decoded = GeminiPhotoEnhancer.decodeScaledOrientedBitmap(getApplication(), uri)
+            if (_state.value.sourceUri != uri) return@launch
             if (decoded != null) {
                 _state.update {
                     it.copy(
@@ -79,7 +86,9 @@ class AiPhotoEditorViewModel(application: Application) : AndroidViewModel(applic
                     it.copy(
                         sourceBitmap = null,
                         isLoadingSource = false,
-                        status = AiEditStatus.Error("Unable to open this image format. Select a JPEG, PNG, or WebP photo.")
+                        status = AiEditStatus.Error(
+                            "Unable to open this photo. Select a JPEG, PNG, WebP, or HEIC image."
+                        )
                     )
                 }
             }
@@ -126,7 +135,11 @@ class AiPhotoEditorViewModel(application: Application) : AndroidViewModel(applic
                 )
             }
 
-            val result = GeminiPhotoEnhancer.editBitmapWithGemini(inputBitmap, prompt)
+            val result = GeminiPhotoEnhancer.editBitmapWithGemini(
+                context = getApplication(),
+                inputBitmap = inputBitmap,
+                prompt = prompt
+            )
             result.onSuccess { editedBitmap ->
                 _state.update {
                     it.copy(
@@ -165,8 +178,9 @@ class AiPhotoEditorViewModel(application: Application) : AndroidViewModel(applic
     fun promoteEditedAsSource() {
         val success = _state.value.status as? AiEditStatus.Success ?: return
         val scaled = GeminiPhotoEnhancer.scaleDownIfNeeded(
-            success.editedBitmap,
-            GeminiPhotoEnhancer.MAX_INPUT_EDGE_PX
+            bitmap = success.editedBitmap,
+            maxEdge = GeminiPhotoEnhancer.MAX_INPUT_EDGE_PX,
+            recycleSource = false
         )
         _state.update {
             it.copy(

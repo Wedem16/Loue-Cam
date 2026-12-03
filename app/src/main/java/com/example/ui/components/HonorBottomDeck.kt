@@ -1,5 +1,6 @@
 package com.example.ui.components
 
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -17,24 +18,31 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.AutoAwesome
+import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.FaceRetouchingNatural
 import androidx.compose.material.icons.outlined.KeyboardArrowUp
 import androidx.compose.material.icons.outlined.Movie
+import androidx.compose.material.icons.outlined.PhotoCamera
 import androidx.compose.material.icons.outlined.PhotoLibrary
 import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.Sync
+import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material.icons.outlined.Videocam
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -56,14 +64,18 @@ import com.example.camera.model.CameraMode
 import com.example.camera.model.CameraUiState
 import com.example.camera.model.LensFacing
 import com.example.camera.model.MoreSubMode
+import com.example.ui.theme.CharcoalDeck
 import com.example.ui.theme.CrispOffWhite
 import com.example.ui.theme.GraphiteSurface
 import com.example.ui.theme.MutedSlate
 import com.example.ui.theme.ObsidianCanvas
 import com.example.ui.theme.RecordCrimson
+import com.example.ui.theme.SlateBorder
 import com.example.ui.theme.StudioAmber
 import java.util.Locale
 import kotlin.math.abs
+import kotlin.math.ln
+import kotlin.math.pow
 import kotlin.math.roundToInt
 
 @Composable
@@ -77,66 +89,89 @@ fun ViewfinderZoomAndSideTools(
     modifier: Modifier = Modifier
 ) {
     val activeCam = uiState.activeCamera
-    val rearLenses = uiState.probedCameras.filter { it.facing == LensFacing.REAR }
+    val isFront = activeCam?.facing == LensFacing.FRONT
+    var showZoomSlider by remember(isFront) { mutableStateOf(false) }
+
+    val presets = if (isFront) {
+        listOf(1.0f, 2.0f)
+    } else {
+        listOf(0.7f, 1.0f, 2.0f, 5.0f, 10.0f, 30.0f)
+    }
+    val selectedPreset = presets.minByOrNull { preset ->
+        abs(ln(uiState.zoomRatio.coerceAtLeast(0.5f).toDouble()) - ln(preset.toDouble()))
+    } ?: 1.0f
 
     Box(
         modifier = modifier
             .fillMaxWidth()
             .padding(horizontal = 14.dp, vertical = 10.dp)
     ) {
-        // Floating zoom pill centered at bottom of viewfinder (Screenshots 7 & 8)
-        Row(
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .clip(RoundedCornerShape(22.dp))
-                .background(Color(0x8A262629))
-                .padding(horizontal = 4.dp, vertical = 4.dp),
-            horizontalArrangement = Arrangement.spacedBy(2.dp),
-            verticalAlignment = Alignment.CenterVertically
+        Column(
+            modifier = Modifier.align(Alignment.BottomCenter),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            if (activeCam?.facing == LensFacing.REAR && rearLenses.size > 1) {
-                rearLenses.forEach { lens ->
-                    val active = lens.cameraId == activeCam.cameraId && uiState.zoomRatio <= 1.15f
-                    ZoomCircleBadge(
-                        text = lens.zoomBadge,
-                        selected = active,
-                        testTag = "zoom_lens_${lens.cameraId}",
-                        onClick = { onSelectLens(lens) }
-                    )
-                }
+            AnimatedVisibility(visible = showZoomSlider && !isFront) {
+                ZoomPrecisionSliderBar(
+                    currentZoom = uiState.zoomRatio,
+                    onZoomChange = onZoomChange,
+                    onClose = { showZoomSlider = false }
+                )
             }
 
-            val presets = if (uiState.activeMode == CameraMode.PRO) {
-                listOf(0.6f, 1.0f, 2.0f)
-            } else {
-                listOf(0.6f, 1.0f, 2.0f, 4.0f)
-            }
-            val maxZoom = activeCam?.zoomRatioRange?.endInclusive ?: 8f
-            val minZoom = activeCam?.zoomRatioRange?.start ?: 1f
-
-            presets.filter { it >= minZoom - 0.1f && it <= maxZoom + 0.1f || it == 1.0f }
-                .forEach { preset ->
-                    val isSelected = abs(uiState.zoomRatio - preset) < 0.25f
-                    val label = when {
-                        preset == 1.0f -> if (isSelected) {
-                            String.format(Locale.US, "%.0fx", uiState.zoomRatio).let {
-                                if (abs(uiState.zoomRatio - 1.0f) < 0.08f) "1x"
-                                else String.format(Locale.US, "%.1fx", uiState.zoomRatio)
-                            }
-                        } else "1"
-                        preset < 1f -> "0.6"
-                        else -> "${preset.toInt()}"
+            // Floating zoom pill centered at bottom of viewfinder: 0.7 | 1x | 2 | 5 | 10 | 30
+            Row(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(24.dp))
+                    .background(Color(0x9A222226))
+                    .border(1.dp, Color.White.copy(alpha = 0.08f), RoundedCornerShape(24.dp))
+                    .padding(horizontal = 4.dp, vertical = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(2.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                presets.forEach { preset ->
+                    val isSelected = abs(preset - selectedPreset) < 0.05f
+                    val label = if (isSelected) {
+                        formatZoomReadout(uiState.zoomRatio)
+                    } else if (preset < 1f) {
+                        "0.7"
+                    } else {
+                        "${preset.toInt()}"
                     }
+                    val presetTag = if (preset < 1f) "zoom_pill_0_7" else "zoom_pill_${preset.toInt()}x"
                     ZoomCircleBadge(
                         text = label,
                         selected = isSelected,
-                        testTag = "zoom_pill_$preset",
+                        testTag = presetTag,
                         onClick = {
-                            val clamped = preset.coerceIn(minZoom, maxZoom)
-                            onZoomChange(clamped)
+                            if (isSelected && !isFront) {
+                                showZoomSlider = !showZoomSlider
+                            } else {
+                                onZoomChange(preset)
+                            }
                         }
                     )
                 }
+
+                if (!isFront) {
+                    Box(
+                        modifier = Modifier
+                            .size(34.dp)
+                            .clip(CircleShape)
+                            .background(if (showZoomSlider) Color(0xCC4A4A50) else Color.Transparent)
+                            .clickable { showZoomSlider = !showZoomSlider }
+                            .testTag("zoom_slider_toggle_button"),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = if (showZoomSlider) Icons.Outlined.Close else Icons.Outlined.Tune,
+                            contentDescription = "Zoom 0.7x to 30x slider",
+                            tint = if (showZoomSlider) StudioAmber else CrispOffWhite.copy(alpha = 0.85f),
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                }
+            }
         }
 
         // Right-edge floating AI Studio, AI Enhance & Film LUT buttons (Screenshot 7)
@@ -203,6 +238,84 @@ fun ViewfinderZoomAndSideTools(
 }
 
 @Composable
+private fun ZoomPrecisionSliderBar(
+    currentZoom: Float,
+    onZoomChange: (Float) -> Unit,
+    onClose: () -> Unit
+) {
+    val sliderPos = remember(currentZoom) { zoomToSliderPos(currentZoom) }
+    Column(
+        modifier = Modifier
+            .widthIn(max = 310.dp)
+            .fillMaxWidth(0.84f)
+            .clip(RoundedCornerShape(18.dp))
+            .background(CharcoalDeck.copy(alpha = 0.92f))
+            .border(1.dp, SlateBorder, RoundedCornerShape(18.dp))
+            .padding(horizontal = 14.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(2.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "Zoom ${formatZoomReadout(currentZoom)}",
+                style = MaterialTheme.typography.labelLarge,
+                color = StudioAmber,
+                fontWeight = FontWeight.SemiBold
+            )
+            Text(
+                text = "0.7x – 30x",
+                style = MaterialTheme.typography.labelSmall,
+                color = MutedSlate,
+                modifier = Modifier.clickable(onClick = onClose)
+            )
+        }
+        Slider(
+            value = sliderPos,
+            onValueChange = { pos -> onZoomChange(sliderPosToZoom(pos)) },
+            colors = SliderDefaults.colors(
+                thumbColor = StudioAmber,
+                activeTrackColor = StudioAmber,
+                inactiveTrackColor = SlateBorder
+            ),
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("zoom_precision_slider")
+        )
+    }
+}
+
+internal fun zoomToSliderPos(zoom: Float): Float {
+    val z = zoom.coerceIn(0.7f, 30.0f)
+    return if (z <= 1.0f) {
+        ((z - 0.7f) / 0.3f) * 0.15f
+    } else {
+        (0.15f + (ln(z.toDouble()) / ln(30.0)).toFloat() * 0.85f).coerceIn(0.15f, 1.0f)
+    }
+}
+
+internal fun sliderPosToZoom(pos: Float): Float {
+    val p = pos.coerceIn(0f, 1f)
+    val raw = if (p <= 0.15f) {
+        0.7f + (p / 0.15f) * 0.3f
+    } else {
+        30.0.pow(((p - 0.15f) / 0.85f).toDouble()).toFloat()
+    }
+    return ((raw * 10f).roundToInt() / 10f).coerceIn(0.7f, 30.0f)
+}
+
+private fun formatZoomReadout(zoom: Float): String {
+    return when {
+        zoom < 0.99f -> String.format(Locale.US, "%.1fx", zoom)
+        abs(zoom - 1.0f) < 0.05f -> "1x"
+        abs(zoom - zoom.roundToInt().toFloat()) < 0.05f -> "${zoom.roundToInt()}x"
+        else -> String.format(Locale.US, "%.1fx", zoom)
+    }
+}
+
+@Composable
 private fun ZoomCircleBadge(
     text: String,
     selected: Boolean,
@@ -215,7 +328,7 @@ private fun ZoomCircleBadge(
             .clip(CircleShape)
             .background(if (selected) Color(0xCC4A4A50) else Color.Transparent)
             .clickable(onClick = onClick)
-            .padding(horizontal = 8.dp, vertical = 6.dp)
+            .padding(horizontal = 7.dp, vertical = 6.dp)
             .testTag(testTag),
         contentAlignment = Alignment.Center
     ) {
@@ -223,8 +336,9 @@ private fun ZoomCircleBadge(
             text = text,
             style = MaterialTheme.typography.labelMedium,
             color = if (selected) StudioAmber else CrispOffWhite,
-            fontSize = 12.sp,
-            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium
+            fontSize = 11.5.sp,
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+            maxLines = 1
         )
     }
 }
@@ -238,13 +352,14 @@ fun HonorBottomDeck(
     onShutterClick: () -> Unit,
     onShutterLongPress: () -> Unit,
     onSwitchFacing: () -> Unit,
-    onQuickSwitchVideo: () -> Unit,
+    onToggleProVideo: () -> Unit,
     onOpenQuickPreview: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val haptic = LocalHapticFeedback.current
     val isMoreGrid = uiState.activeMode == CameraMode.MORE && uiState.activeMoreSubMode == MoreSubMode.NONE
     val isVideoLike = uiState.activeMode == CameraMode.VIDEO ||
+        (uiState.activeMode == CameraMode.PRO && uiState.proControls.isVideoMode) ||
         (uiState.activeMode == CameraMode.MORE &&
             (uiState.activeMoreSubMode == MoreSubMode.SLOW_MO ||
                 uiState.activeMoreSubMode == MoreSubMode.TIME_LAPSE))
@@ -376,7 +491,7 @@ fun HonorBottomDeck(
                     }
                 }
 
-                // Honor-style Shutter Button (White circle for Photo/Pro, Red circle/square for Video)
+                // Honor-style Shutter Button (White circle for Photo/Pro Photo, Red circle/square for Video/Pro Video)
                 Box(
                     modifier = Modifier
                         .size(76.dp)
@@ -417,16 +532,22 @@ fun HonorBottomDeck(
                     }
                 }
 
-                // Right button: Video camcorder in Pro mode (Screenshot 8), Camera Switch in Photo/Video (Screenshots 2, 7)
+                // Right button: Pro Video/Photo toggle in Pro mode (Screenshot 8), Camera Switch in Photo/Video
+                val isPro = uiState.activeMode == CameraMode.PRO
+                val isProVideo = isPro && uiState.proControls.isVideoMode
                 Box(
                     modifier = Modifier
                         .size(48.dp)
                         .clip(CircleShape)
                         .background(GraphiteSurface)
-                        .clickable {
+                        .then(
+                            if (isProVideo) Modifier.border(1.5.dp, StudioAmber, CircleShape)
+                            else Modifier
+                        )
+                        .clickable(enabled = !uiState.isRecording) {
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            if (uiState.activeMode == CameraMode.PRO) {
-                                onQuickSwitchVideo()
+                            if (isPro) {
+                                onToggleProVideo()
                             } else {
                                 onSwitchFacing()
                             }
@@ -435,17 +556,17 @@ fun HonorBottomDeck(
                     contentAlignment = Alignment.Center
                 ) {
                     Icon(
-                        imageVector = if (uiState.activeMode == CameraMode.PRO) {
-                            Icons.Outlined.Videocam
-                        } else {
-                            Icons.Outlined.Sync
+                        imageVector = when {
+                            isProVideo -> Icons.Outlined.PhotoCamera
+                            isPro -> Icons.Outlined.Videocam
+                            else -> Icons.Outlined.Sync
                         },
-                        contentDescription = if (uiState.activeMode == CameraMode.PRO) {
-                            "Switch to Video"
-                        } else {
-                            "Switch Camera"
+                        contentDescription = when {
+                            isProVideo -> "Switch to Pro Photo"
+                            isPro -> "Switch to Pro Video"
+                            else -> "Switch Camera"
                         },
-                        tint = CrispOffWhite,
+                        tint = if (isProVideo) StudioAmber else CrispOffWhite,
                         modifier = Modifier.size(22.dp)
                     )
                 }

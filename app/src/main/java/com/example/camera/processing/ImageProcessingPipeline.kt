@@ -216,13 +216,16 @@ object ImageProcessingPipeline {
         mirrorHorizontal: Boolean,
         watermarkText: String?,
         scanDocumentBoost: Boolean = false,
-        photoFormat: PhotoFormatOption = PhotoFormatOption.JPEG_STANDARD
+        photoFormat: PhotoFormatOption = PhotoFormatOption.JPEG_STANDARD,
+        digitalZoomScale: Float = 1.0f
     ): ByteArray = withContext(Dispatchers.Default) {
+        val safeDigitalZoom = digitalZoomScale.coerceIn(1.0f, 30.0f)
         val needsEdit = filter != CameraFilter.ORIGINAL ||
             aspectRatio != AspectRatioOption.RATIO_4_3 ||
             mirrorHorizontal ||
             !watermarkText.isNullOrBlank() ||
             scanDocumentBoost ||
+            safeDigitalZoom > 1.02f ||
             (photoFormat != PhotoFormatOption.JPEG_STANDARD &&
                 photoFormat != PhotoFormatOption.RAW_DNG &&
                 photoFormat != PhotoFormatOption.RAW_PLUS_JPEG)
@@ -256,8 +259,17 @@ object ImageProcessingPipeline {
         }
 
         // Aspect ratio crop
-        val cropped = cropToAspect(oriented, aspectRatio).also {
+        val aspectCropped = cropToAspect(oriented, aspectRatio).also {
             if (it != oriented) oriented.recycle()
+        }
+
+        // Residual digital zoom crop (when requested zoom e.g. 30x exceeds hardware zoom max)
+        val cropped = if (safeDigitalZoom > 1.02f) {
+            cropCenterForDigitalZoom(aspectCropped, safeDigitalZoom).also {
+                if (it != aspectCropped) aspectCropped.recycle()
+            }
+        } else {
+            aspectCropped
         }
 
         val footerHeight = if (!watermarkText.isNullOrBlank()) {
@@ -374,6 +386,18 @@ object ImageProcessingPipeline {
             val y = (h - newH) / 2
             Bitmap.createBitmap(src, 0, y, w, newH)
         }
+    }
+
+    internal fun cropCenterForDigitalZoom(src: Bitmap, zoomScale: Float): Bitmap {
+        val safeZoom = zoomScale.coerceIn(1.0f, 30.0f)
+        if (safeZoom <= 1.02f) return src
+        val w = src.width
+        val h = src.height
+        val cropW = (w / safeZoom).toInt().coerceIn(64.coerceAtMost(w), w)
+        val cropH = (h / safeZoom).toInt().coerceIn(64.coerceAtMost(h), h)
+        val x = ((w - cropW) / 2).coerceAtLeast(0)
+        val y = ((h - cropH) / 2).coerceAtLeast(0)
+        return Bitmap.createBitmap(src, x, y, cropW, cropH)
     }
 
     suspend fun stitchPanoramaFrames(frames: List<ByteArray>): ByteArray? = withContext(Dispatchers.Default) {
