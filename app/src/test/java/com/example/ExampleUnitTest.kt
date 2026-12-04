@@ -57,4 +57,50 @@ class ExampleUnitTest {
     assertEquals(10.0f, sliderPosToZoom(zoomToSliderPos(10.0f)), 0.2f)
     assertEquals(30.0f, sliderPosToZoom(1f), 0.1f)
   }
+
+  @Test
+  fun `cube lut parser supports 3D LUT trilinear interpolation`() {
+    val cube = """
+      TITLE "Identity Test"
+      LUT_3D_SIZE 2
+      0.0 0.0 0.0
+      1.0 0.0 0.0
+      0.0 1.0 0.0
+      1.0 1.0 0.0
+      0.0 0.0 1.0
+      1.0 0.0 1.0
+      0.0 1.0 1.0
+      1.0 1.0 1.0
+    """.trimIndent()
+    val lut = com.example.camera.processing.CubeLutEngine.parseCubeStream(cube.byteInputStream())
+    assertTrue(lut != null)
+    assertEquals(2, lut!!.size)
+    val mid = lut.sampleRgb(0.25f, 0.5f, 0.75f)
+    assertEquals(0.25f, mid[0], 0.001f)
+    assertEquals(0.5f, mid[1], 0.001f)
+    assertEquals(0.75f, mid[2], 0.001f)
+  }
+
+  @Test
+  fun `all 15 creative filter LUTs have valid 65x65x65 cube asset files`() {
+    val creative = CameraFilter.entries.filter { it != CameraFilter.ORIGINAL }
+    assertEquals(15, creative.size)
+    val assetDirs = listOf(
+      java.io.File("src/main/assets"),
+      java.io.File("app/src/main/assets")
+    )
+    val assetsRoot = assetDirs.firstOrNull { it.exists() }
+      ?: error("Assets directory not found")
+
+    creative.forEach { filter ->
+      val relPath = com.example.camera.processing.CubeLutEngine.assetPathForFilter(filter)
+      assertTrue("Missing asset path for $filter", relPath != null)
+      val file = java.io.File(assetsRoot, relPath!!)
+      assertTrue("Missing LUT file ${file.path}", file.exists() && file.length() > 5_000_000L)
+      val parsed = file.inputStream().use {
+        com.example.camera.processing.CubeLutEngine.parseCubeStream(it)
+      }
+      assertTrue("Failed to parse LUT ${file.path}", parsed != null && parsed.size == 65)
+    }
+  }
 }

@@ -32,6 +32,15 @@ class CameraCapabilityProber(private val context: Context) {
         } catch (_: Exception) {
             emptyList()
         }
+        val concurrentSets: Set<Set<String>> = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            try {
+                manager.concurrentCameraIds
+            } catch (_: Exception) {
+                emptySet()
+            }
+        } else {
+            emptySet()
+        }
 
         val rearIds = mutableListOf<String>()
         val results = mutableListOf<CameraDeviceInfo>()
@@ -203,6 +212,7 @@ class CameraCapabilityProber(private val context: Context) {
                     supportsHeicPhoto = supportsHeicPhoto,
                     supportsConstrainedHighSpeed = supportsHighSpeedCap && highSpeedProfiles.isNotEmpty(),
                     supportsTenBitHdrVideo = supportsTenBitHdr,
+                    supportsConcurrentDualCamera = concurrentSets.any { it.contains(cameraId) && it.size >= 2 },
                     supportedDynamicRangeProfiles = dynamicRangeProfiles,
                     binnedPhotoSize = binnedSize,
                     fullResPhotoSize = fullResSize,

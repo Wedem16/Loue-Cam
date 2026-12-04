@@ -86,10 +86,11 @@ fun MoreModesOverlay(
                     horizontalArrangement = Arrangement.SpaceEvenly
                 ) {
                     rowItems.forEach { item ->
-                        val supported = when (item.subMode) {
-                            MoreSubMode.SLOW_MO -> activeCamera?.supportsConstrainedHighSpeed == true
-                            MoreSubMode.HIGH_RES -> activeCamera?.canUseFullResToggle == true
-                            else -> true
+                        val badgeText = when {
+                            item.subMode == MoreSubMode.HIGH_RES && activeCamera?.canUseFullResToggle != true -> "MAX RES"
+                            item.subMode == MoreSubMode.SLOW_MO && activeCamera?.supportsConstrainedHighSpeed != true -> "60FPS"
+                            item.subMode == MoreSubMode.MULTI_VIDEO && activeCamera?.supportsConcurrentDualCamera != true -> "SINGLE"
+                            else -> null
                         }
                         Column(
                             modifier = Modifier
@@ -105,24 +106,24 @@ fun MoreModesOverlay(
                             Icon(
                                 imageVector = item.icon,
                                 contentDescription = item.title,
-                                tint = if (supported) CrispOffWhite else MutedSlate.copy(alpha = 0.55f),
+                                tint = CrispOffWhite,
                                 modifier = Modifier.size(34.dp)
                             )
                             Spacer(modifier = Modifier.height(10.dp))
                             Text(
                                 text = item.title,
                                 style = MaterialTheme.typography.labelMedium,
-                                color = if (supported) CrispOffWhite else MutedSlate.copy(alpha = 0.55f),
+                                color = CrispOffWhite,
                                 fontSize = 11.sp,
                                 fontWeight = FontWeight.Medium,
                                 textAlign = TextAlign.Center,
                                 lineHeight = 14.sp
                             )
-                            if (item.subMode == MoreSubMode.HIGH_RES && !supported) {
+                            if (badgeText != null) {
                                 Text(
-                                    text = "MAX RES",
+                                    text = badgeText,
                                     style = MaterialTheme.typography.labelSmall,
-                                    color = StudioAmber.copy(alpha = 0.7f),
+                                    color = StudioAmber.copy(alpha = 0.8f),
                                     fontSize = 9.sp
                                 )
                             }

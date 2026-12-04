@@ -51,8 +51,10 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -440,17 +442,43 @@ private fun CameraViewfinderArea(
         (uiState.activeMode == CameraMode.PRO && uiState.proControls.isVideoMode) ||
         (uiState.activeMode == CameraMode.MORE &&
             (uiState.activeMoreSubMode == MoreSubMode.SLOW_MO ||
-                uiState.activeMoreSubMode == MoreSubMode.TIME_LAPSE))
+                uiState.activeMoreSubMode == MoreSubMode.TIME_LAPSE ||
+                uiState.activeMoreSubMode == MoreSubMode.MULTI_VIDEO))
+    val isUnderwater = uiState.activeMode == CameraMode.MORE && uiState.activeMoreSubMode == MoreSubMode.UNDERWATER
 
     val displayRotation = getDisplayRotation(context)
     val sensorOrientationDeg = uiState.activeCamera?.sensorOrientationDeg ?: 90
     val latestPreviewSize by rememberUpdatedState(previewSize)
     val latestSensorOrientation by rememberUpdatedState(sensorOrientationDeg)
     val latestZoomRatio by rememberUpdatedState(uiState.zoomRatio)
+    var textureViewRef by remember { mutableStateOf<TextureView?>(null) }
 
-    val liveFilterEffect = remember(uiState.activeFilter) {
-        if (uiState.activeFilter != CameraFilter.ORIGINAL && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+    LaunchedEffect(uiState.activeMode, uiState.proControls.isVideoMode, uiState.showHistogram, textureViewRef) {
+        val sampleVideoHistogram = uiState.activeMode == CameraMode.PRO &&
+            uiState.proControls.isVideoMode &&
+            uiState.showHistogram
+        if (!sampleVideoHistogram) return@LaunchedEffect
+        while (true) {
+            val tv = textureViewRef
+            if (tv != null && tv.isAvailable) {
+                val bmp = tv.getBitmap(64, 48)
+                if (bmp != null) {
+                    viewModel.updateHistogramFromBitmap(bmp)
+                    bmp.recycle()
+                }
+            }
+            kotlinx.coroutines.delay(220L)
+        }
+    }
+
+    val liveFilterEffect = remember(uiState.activeFilter, isUnderwater) {
+        if ((uiState.activeFilter != CameraFilter.ORIGINAL || isUnderwater) &&
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
+        ) {
             val matrix = ImageProcessingPipeline.colorMatrixForFilter(uiState.activeFilter)
+            if (isUnderwater) {
+                matrix.postConcat(ImageProcessingPipeline.underwaterColorMatrix())
+            }
             android.graphics.RenderEffect
                 .createColorFilterEffect(ColorMatrixColorFilter(matrix))
                 .asComposeRenderEffect()
@@ -534,6 +562,7 @@ private fun CameraViewfinderArea(
                 AndroidView(
                     factory = { ctx ->
                         TextureView(ctx).apply {
+                            textureViewRef = this
                             surfaceTextureListener = object : TextureView.SurfaceTextureListener {
                                 override fun onSurfaceTextureAvailable(
                                     surface: SurfaceTexture,
@@ -568,6 +597,9 @@ private fun CameraViewfinderArea(
                                 }
 
                                 override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean {
+                                    if (textureViewRef === this@apply) {
+                                        textureViewRef = null
+                                    }
                                     viewModel.onSurfaceTextureDestroyed()
                                     return true
                                 }
@@ -577,6 +609,9 @@ private fun CameraViewfinderArea(
                         }
                     },
                     update = { textureView ->
+                        if (textureViewRef !== textureView) {
+                            textureViewRef = textureView
+                        }
                         if (textureView.width > 0 && textureView.height > 0) {
                             configureTextureTransform(
                                 textureView = textureView,
@@ -670,8 +705,9 @@ private fun CameraViewfinderArea(
                     uiState = uiState,
                     onSelectLens = viewModel::selectCameraDevice,
                     onZoomChange = viewModel::updateZoomRatio,
-                    onToggleAiEnhance = viewModel::toggleAiEnhance,
+                    onTriggerAiButtonAction = viewModel::triggerConfiguredAiButtonAction,
                     onToggleFilmLut = viewModel::toggleFilmLut,
+                    onSelectFilter = viewModel::selectFilter,
                     onOpenAiEditor = { viewModel.openAiEditor() }
                 )
             }
@@ -689,8 +725,9 @@ private fun CameraViewfinderArea(
                 uiState = uiState,
                 onSelectLens = viewModel::selectCameraDevice,
                 onZoomChange = viewModel::updateZoomRatio,
-                onToggleAiEnhance = viewModel::toggleAiEnhance,
+                onTriggerAiButtonAction = viewModel::triggerConfiguredAiButtonAction,
                 onToggleFilmLut = viewModel::toggleFilmLut,
+                onSelectFilter = viewModel::selectFilter,
                 onOpenAiEditor = { viewModel.openAiEditor() },
                 modifier = Modifier.align(Alignment.BottomCenter)
             )
@@ -852,7 +889,7 @@ private fun hasPermission(context: Context, permission: String): Boolean {
 @Suppress("DEPRECATION")
 private fun getDisplayRotation(context: Context): Int {
     return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-        context.display?.rotation ?: Surface.ROTATION_0
+        runCatching { context.display.rotation }.getOrDefault(Surface.ROTATION_0)
     } else {
         val wm = context.getSystemService(Context.WINDOW_SERVICE) as? WindowManager
         wm?.defaultDisplay?.rotation ?: Surface.ROTATION_0

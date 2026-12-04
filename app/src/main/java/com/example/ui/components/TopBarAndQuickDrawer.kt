@@ -223,7 +223,7 @@ fun HonorTopBar(
                             )
                         }
                         val specLabel = if (uiState.activeMoreSubMode == MoreSubMode.SLOW_MO) {
-                            uiState.selectedHighSpeedProfile?.label ?: "120fps"
+                            uiState.selectedHighSpeedProfile?.label ?: "${uiState.settings.videoResolution.shortLabel} · 60"
                         } else {
                             "${uiState.settings.videoResolution.shortLabel} · ${uiState.settings.videoFps.fps}"
                         }
@@ -318,7 +318,8 @@ fun QuickControlsDrawerOverlay(
         (uiState.activeMode == CameraMode.PRO && uiState.proControls.isVideoMode) ||
         (uiState.activeMode == CameraMode.MORE &&
             (uiState.activeMoreSubMode == MoreSubMode.SLOW_MO ||
-                uiState.activeMoreSubMode == MoreSubMode.TIME_LAPSE))
+                uiState.activeMoreSubMode == MoreSubMode.TIME_LAPSE ||
+                uiState.activeMoreSubMode == MoreSubMode.MULTI_VIDEO))
 
     AnimatedVisibility(
         visible = uiState.showQuickControlsDrawer,

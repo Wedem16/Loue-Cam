@@ -335,6 +335,7 @@ data class CameraDeviceInfo(
     val supportsHeicPhoto: Boolean = false,
     val supportsConstrainedHighSpeed: Boolean,
     val supportsTenBitHdrVideo: Boolean,
+    val supportsConcurrentDualCamera: Boolean = false,
     val supportedDynamicRangeProfiles: List<Long>,
     val binnedPhotoSize: Size?,
     val fullResPhotoSize: Size?,

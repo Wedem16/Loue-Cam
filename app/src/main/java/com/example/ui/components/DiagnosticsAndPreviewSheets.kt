@@ -1,7 +1,11 @@
 package com.example.ui.components
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -14,31 +18,41 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.AutoAwesome
+import androidx.compose.material.icons.outlined.ContentCopy
+import androidx.compose.material.icons.outlined.DocumentScanner
 import androidx.compose.material.icons.outlined.PhotoLibrary
 import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.Share
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -48,10 +62,15 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.media3.common.MediaItem
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.ui.PlayerView
 import coil.compose.AsyncImage
 import com.example.R
 import com.example.camera.model.CameraDeviceInfo
 import com.example.camera.model.CameraUiState
+import com.example.camera.processing.MlKitProcessors
 import com.example.ui.theme.CrispOffWhite
 import com.example.ui.theme.DeepAmberContainer
 import com.example.ui.theme.GraphiteSurface
@@ -61,6 +80,7 @@ import com.example.ui.theme.SettingsCardSurface
 import com.example.ui.theme.SlateBorder
 import com.example.ui.theme.StudioAmber
 import com.example.ui.theme.TelemetryEmerald
+import kotlinx.coroutines.launch
 import java.util.Locale
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -158,7 +178,7 @@ fun HardwareDiagnosticsSheet(
                         )
 
                         Text(
-                            text = "RAW DNG: ${if (cam.supportsRawDng) "Supported" else "No"} · 10-bit HDR/Dolby: ${if (cam.supportsTenBitHdrVideo) "Supported" else "HEVC Fallback"} · Flash: ${if (cam.hasFlash) "Rear Yes" else "No"}",
+                            text = "RAW DNG: ${if (cam.supportsRawDng) "Supported" else "No"} · 10-bit HDR/Dolby: ${if (cam.supportsTenBitHdrVideo) "Supported" else "HEVC Fallback"} · Dual-Cam: ${if (cam.supportsConcurrentDualCamera) "Yes" else "Single"} · Flash: ${if (cam.hasFlash) "Rear Yes" else "No"}",
                             style = MaterialTheme.typography.labelSmall,
                             color = MutedSlate
                         )
@@ -191,8 +211,12 @@ fun QuickPreviewSheet(
     onDismiss: () -> Unit
 ) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     var selectedItem by remember(uiState.latestMedia) { mutableStateOf(uiState.latestMedia) }
     var pickedExternalUri by remember { mutableStateOf<Uri?>(null) }
+    var isScanningOcr by remember { mutableStateOf(false) }
+    var extractedOcrText by remember { mutableStateOf<String?>(null) }
+    var ocrError by remember { mutableStateOf<String?>(null) }
 
     val handlePickedUri: (Uri?) -> Unit = { uri ->
         if (uri != null) {
@@ -273,22 +297,12 @@ fun QuickPreviewSheet(
             ) {
                 if (previewUri != null) {
                     if (isVideoPreview) {
-                        Column(
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Outlined.PlayArrow,
-                                contentDescription = null,
-                                tint = StudioAmber,
-                                modifier = Modifier.size(48.dp)
-                            )
-                            Text(
-                                text = if (pickedExternalUri != null) "Video Selected" else (selectedItem?.fileName ?: "Video Ready"),
-                                style = MaterialTheme.typography.labelMedium,
-                                color = CrispOffWhite
-                            )
-                        }
+                        InlineMedia3VideoPlayer(
+                            uri = previewUri,
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .testTag("quick_preview_video_player")
+                        )
                     } else {
                         AsyncImage(
                             model = previewUri,
@@ -394,7 +408,40 @@ fun QuickPreviewSheet(
                     Text("Photo Picker")
                 }
 
-                if (!isVideoPreview) {
+                if (!isVideoPreview && previewUri != null) {
+                    OutlinedButton(
+                        enabled = !isScanningOcr,
+                        onClick = {
+                            isScanningOcr = true
+                            ocrError = null
+                            extractedOcrText = null
+                            scope.launch {
+                                val res = MlKitProcessors.extractDocumentText(context, previewUri)
+                                isScanningOcr = false
+                                res.onSuccess { extractedOcrText = it }
+                                    .onFailure { ocrError = it.localizedMessage ?: "No text detected" }
+                            }
+                        },
+                        modifier = Modifier
+                            .defaultMinSize(minHeight = 48.dp)
+                            .testTag("preview_ocr_scan_button")
+                    ) {
+                        if (isScanningOcr) {
+                            CircularProgressIndicator(
+                                color = StudioAmber,
+                                strokeWidth = 2.dp,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        } else {
+                            Icon(
+                                imageVector = Icons.Outlined.DocumentScanner,
+                                contentDescription = "Scan OCR Text",
+                                tint = StudioAmber,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+
                     Button(
                         onClick = { onOpenAiEditor(previewUri) },
                         colors = ButtonDefaults.buttonColors(
@@ -445,6 +492,99 @@ fun QuickPreviewSheet(
                     }
                 }
             }
+
+            if (ocrError != null) {
+                Text(
+                    text = ocrError!!,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = StudioAmber
+                )
+            }
+
+            if (!extractedOcrText.isNullOrBlank()) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(GraphiteSurface)
+                        .border(1.dp, StudioAmber.copy(alpha = 0.45f), RoundedCornerShape(12.dp))
+                        .padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Recognized Text (ML Kit OCR)",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = StudioAmber
+                        )
+                        TextButton(
+                            onClick = {
+                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                cm?.setPrimaryClip(ClipData.newPlainText("Optic 600 OCR", extractedOcrText))
+                                Toast.makeText(context, "Copied text to clipboard", Toast.LENGTH_SHORT).show()
+                            }
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.ContentCopy,
+                                contentDescription = "Copy OCR text",
+                                tint = StudioAmber,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.size(4.dp))
+                            Text("Copy", color = StudioAmber)
+                        }
+                    }
+                    Text(
+                        text = extractedOcrText!!,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = CrispOffWhite,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 110.dp)
+                            .verticalScroll(rememberScrollState())
+                            .testTag("ocr_result_text")
+                    )
+                }
+            }
         }
     }
+}
+
+@Composable
+private fun InlineMedia3VideoPlayer(
+    uri: Uri,
+    modifier: Modifier = Modifier
+) {
+    val context = LocalContext.current
+    val player = remember(uri) {
+        ExoPlayer.Builder(context).build().apply {
+            setMediaItem(MediaItem.fromUri(uri))
+            repeatMode = ExoPlayer.REPEAT_MODE_ONE
+            prepare()
+            playWhenReady = true
+        }
+    }
+    DisposableEffect(player) {
+        onDispose {
+            player.release()
+        }
+    }
+    AndroidView(
+        factory = { ctx ->
+            PlayerView(ctx).apply {
+                this.player = player
+                useController = true
+            }
+        },
+        update = { view ->
+            if (view.player !== player) {
+                view.player = player
+            }
+        },
+        modifier = modifier
+    )
 }

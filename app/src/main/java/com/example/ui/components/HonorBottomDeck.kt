@@ -60,6 +60,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import com.example.camera.model.CameraDeviceInfo
+import com.example.camera.model.CameraFilter
 import com.example.camera.model.CameraMode
 import com.example.camera.model.CameraUiState
 import com.example.camera.model.LensFacing
@@ -83,8 +84,9 @@ fun ViewfinderZoomAndSideTools(
     uiState: CameraUiState,
     onSelectLens: (CameraDeviceInfo) -> Unit,
     onZoomChange: (Float) -> Unit,
-    onToggleAiEnhance: () -> Unit,
+    onTriggerAiButtonAction: () -> Unit,
     onToggleFilmLut: () -> Unit,
+    onSelectFilter: (CameraFilter) -> Unit,
     onOpenAiEditor: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -117,6 +119,43 @@ fun ViewfinderZoomAndSideTools(
                     onZoomChange = onZoomChange,
                     onClose = { showZoomSlider = false }
                 )
+            }
+
+            if (uiState.settings.recommendFilters &&
+                uiState.activeFilter == CameraFilter.ORIGINAL &&
+                !uiState.isRecording &&
+                (uiState.activeMode == CameraMode.PHOTO ||
+                    uiState.activeMode == CameraMode.PORTRAIT ||
+                    uiState.activeMode == CameraMode.NIGHT)
+            ) {
+                val suggested = when (uiState.activeMode) {
+                    CameraMode.NIGHT -> CameraFilter.MOONLIGHT
+                    CameraMode.PORTRAIT -> CameraFilter.KODAK_PORTRA
+                    else -> CameraFilter.CINE_TEAL_ORANGE
+                }
+                Row(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(Color(0xA81C1C1E))
+                        .border(1.dp, StudioAmber.copy(alpha = 0.55f), RoundedCornerShape(16.dp))
+                        .clickable { onSelectFilter(suggested) }
+                        .padding(horizontal = 10.dp, vertical = 5.dp)
+                        .testTag("recommended_lut_chip"),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(10.dp)
+                            .clip(CircleShape)
+                            .background(Color(suggested.swatchHex))
+                    )
+                    Text(
+                        text = "Try ${suggested.label}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = StudioAmber
+                    )
+                }
             }
 
             // Floating zoom pill centered at bottom of viewfinder: 0.7 | 1x | 2 | 5 | 10 | 30
@@ -204,13 +243,13 @@ fun ViewfinderZoomAndSideTools(
                         .size(48.dp)
                         .clip(CircleShape)
                         .background(Color(0x99303034))
-                        .clickable(onClick = onToggleAiEnhance)
+                        .clickable(onClick = onTriggerAiButtonAction)
                         .testTag("vf_ai_enhance_button"),
                     contentAlignment = Alignment.Center
                 ) {
                     Icon(
                         imageVector = Icons.Outlined.FaceRetouchingNatural,
-                        contentDescription = "AI Enhance",
+                        contentDescription = uiState.settings.aiButtonAction,
                         tint = if (uiState.isAiEnhanceEnabled) StudioAmber else CrispOffWhite,
                         modifier = Modifier.size(22.dp)
                     )
@@ -362,7 +401,8 @@ fun HonorBottomDeck(
         (uiState.activeMode == CameraMode.PRO && uiState.proControls.isVideoMode) ||
         (uiState.activeMode == CameraMode.MORE &&
             (uiState.activeMoreSubMode == MoreSubMode.SLOW_MO ||
-                uiState.activeMoreSubMode == MoreSubMode.TIME_LAPSE))
+                uiState.activeMoreSubMode == MoreSubMode.TIME_LAPSE ||
+                uiState.activeMoreSubMode == MoreSubMode.MULTI_VIDEO))
 
     Column(
         modifier = modifier

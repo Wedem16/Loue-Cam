@@ -1,5 +1,6 @@
 package com.example.camera.processing
 
+import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
@@ -54,6 +55,34 @@ object ImageProcessingPipeline {
         val maxBin = counts.maxOrNull()?.coerceAtLeast(1) ?: 1
         return counts.map { (it.toFloat() / maxBin.toFloat()).coerceIn(0f, 1f) }
     }
+
+    fun computeBitmapLumaHistogram(bitmap: Bitmap, bins: Int = 64): List<Float> {
+        val w = bitmap.width
+        val h = bitmap.height
+        if (w <= 0 || h <= 0) return List(bins) { 0f }
+        val pixels = IntArray(w * h)
+        bitmap.getPixels(pixels, 0, w, 0, 0, w, h)
+        val counts = IntArray(bins)
+        for (px in pixels) {
+            val r = (px ushr 16) and 0xFF
+            val g = (px ushr 8) and 0xFF
+            val b = px and 0xFF
+            val luma = ((54 * r + 183 * g + 19 * b) shr 8).coerceIn(0, 255)
+            val bin = ((luma * bins) / 256).coerceIn(0, bins - 1)
+            counts[bin]++
+        }
+        val maxBin = counts.maxOrNull()?.coerceAtLeast(1) ?: 1
+        return counts.map { (it.toFloat() / maxBin.toFloat()).coerceIn(0f, 1f) }
+    }
+
+    fun underwaterColorMatrix(): ColorMatrix = ColorMatrix(
+        floatArrayOf(
+            1.28f, 0.14f, 0.0f, 0f, 10f,
+            0.0f, 1.02f, 0.04f, 0f, 0f,
+            0.0f, -0.04f, 0.90f, 0f, -4f,
+            0f, 0f, 0f, 1f, 0f
+        )
+    )
 
     fun colorMatrixForFilter(filter: CameraFilter): ColorMatrix {
         return when (filter) {
@@ -217,7 +246,10 @@ object ImageProcessingPipeline {
         watermarkText: String?,
         scanDocumentBoost: Boolean = false,
         photoFormat: PhotoFormatOption = PhotoFormatOption.JPEG_STANDARD,
-        digitalZoomScale: Float = 1.0f
+        digitalZoomScale: Float = 1.0f,
+        context: Context? = null,
+        portraitBokeh: Boolean = false,
+        underwaterBoost: Boolean = false
     ): ByteArray = withContext(Dispatchers.Default) {
         val safeDigitalZoom = digitalZoomScale.coerceIn(1.0f, 30.0f)
         val needsEdit = filter != CameraFilter.ORIGINAL ||
@@ -225,6 +257,8 @@ object ImageProcessingPipeline {
             mirrorHorizontal ||
             !watermarkText.isNullOrBlank() ||
             scanDocumentBoost ||
+            portraitBokeh ||
+            underwaterBoost ||
             safeDigitalZoom > 1.02f ||
             (photoFormat != PhotoFormatOption.JPEG_STANDARD &&
                 photoFormat != PhotoFormatOption.RAW_DNG &&
@@ -272,21 +306,38 @@ object ImageProcessingPipeline {
             aspectCropped
         }
 
+        val sourceForRender = if (portraitBokeh) {
+            MlKitProcessors.applyPortraitBokeh(cropped).also {
+                if (it != cropped) cropped.recycle()
+            }
+        } else {
+            cropped
+        }
+
         val footerHeight = if (!watermarkText.isNullOrBlank()) {
-            (cropped.height * 0.065f).toInt().coerceIn(54, 140)
+            (sourceForRender.height * 0.065f).toInt().coerceIn(54, 140)
         } else {
             0
         }
 
         val outBitmap = Bitmap.createBitmap(
-            cropped.width,
-            cropped.height + footerHeight,
+            sourceForRender.width,
+            sourceForRender.height + footerHeight,
             Bitmap.Config.ARGB_8888
         )
         val canvas = Canvas(outBitmap)
 
+        val cubeLut = if (context != null && filter != CameraFilter.ORIGINAL) {
+            CubeLutEngine.loadLut(context, filter)
+        } else {
+            null
+        }
+
         val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
-        val matrix = colorMatrixForFilter(filter)
+        val matrix = if (cubeLut == null) colorMatrixForFilter(filter) else ColorMatrix()
+        if (underwaterBoost) {
+            matrix.postConcat(underwaterColorMatrix())
+        }
         if (scanDocumentBoost) {
             matrix.postConcat(
                 ColorMatrix(
@@ -300,8 +351,13 @@ object ImageProcessingPipeline {
             )
         }
         paint.colorFilter = ColorMatrixColorFilter(matrix)
-        canvas.drawBitmap(cropped, 0f, 0f, paint)
-        cropped.recycle()
+        canvas.drawBitmap(sourceForRender, 0f, 0f, paint)
+        val imageAreaHeight = sourceForRender.height
+        sourceForRender.recycle()
+
+        if (cubeLut != null) {
+            CubeLutEngine.applyToBitmapInPlace(outBitmap, cubeLut, heightLimit = imageAreaHeight)
+        }
 
         if (footerHeight > 0 && !watermarkText.isNullOrBlank()) {
             val bgPaint = Paint().apply { color = Color.parseColor("#0D0F12") }

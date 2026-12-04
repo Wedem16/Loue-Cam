@@ -327,11 +327,13 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         if (state.isRecording) return
         val cam = state.activeCamera
         if (subMode == MoreSubMode.SLOW_MO && (cam == null || !cam.supportsConstrainedHighSpeed)) {
-            postTransientStatus("120/240fps High-Speed Video unsupported on this camera ID")
-            return
-        }
-        if (subMode == MoreSubMode.HIGH_RES && (cam == null || !cam.canUseFullResToggle)) {
-            postTransientStatus("Full-res 200MP sensor output unsupported on this camera ID")
+            postTransientStatus("Slow-Mo 60fps active (120/240fps hardware unsupported on lens)")
+        } else if (subMode == MoreSubMode.HIGH_RES && (cam == null || !cam.canUseFullResToggle)) {
+            val maxSize = cam?.supportedJpegSizes?.firstOrNull()
+            val label = if (maxSize != null) "${maxSize.width}×${maxSize.height}" else "maximum resolution"
+            postTransientStatus("High-Res active ($label max sensor output)")
+        } else if (subMode == MoreSubMode.MULTI_VIDEO && cam?.supportsConcurrentDualCamera != true) {
+            postTransientStatus("Multi-Video active (concurrent dual-cam unsupported — single-stream recording)")
         }
         _uiState.update {
             it.copy(
@@ -358,11 +360,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         if (_uiState.value.isRecording) return
         _uiState.update { state ->
             val defaultHs = camera.supportedHighSpeedProfiles.firstOrNull()
-            val nextSubMode = if (state.activeMoreSubMode == MoreSubMode.SLOW_MO && !camera.supportsConstrainedHighSpeed) {
-                MoreSubMode.NONE
-            } else {
-                state.activeMoreSubMode
-            }
+            val nextSubMode = state.activeMoreSubMode
             val initialZoom = if (camera.facing == LensFacing.REAR && camera.zoomBadge == "0.7") {
                 0.7f
             } else {
@@ -811,7 +809,8 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             (state.activeMode == CameraMode.PRO && state.proControls.isVideoMode) ||
             (state.activeMode == CameraMode.MORE &&
                 (state.activeMoreSubMode == MoreSubMode.SLOW_MO ||
-                    state.activeMoreSubMode == MoreSubMode.TIME_LAPSE))
+                    state.activeMoreSubMode == MoreSubMode.TIME_LAPSE ||
+                    state.activeMoreSubMode == MoreSubMode.MULTI_VIDEO))
         if (isVideoMode) {
             engine.captureStillOrMode()
             return
@@ -869,6 +868,19 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
     fun closeAiEditor() {
         _uiState.update { it.copy(showAiEditorSheet = false) }
+    }
+
+    fun updateHistogramFromBitmap(bitmap: android.graphics.Bitmap) {
+        val bins = com.example.camera.processing.ImageProcessingPipeline.computeBitmapLumaHistogram(bitmap)
+        sensorTelemetry.updateHistogram(bins)
+    }
+
+    fun triggerConfiguredAiButtonAction() {
+        when (_uiState.value.settings.aiButtonAction) {
+            "Film LUT" -> toggleFilmLut()
+            "Document Scan" -> selectMoreSubMode(MoreSubMode.SCAN_DOCUMENT)
+            else -> toggleAiEnhance()
+        }
     }
 
     fun saveAiEditedJpeg(

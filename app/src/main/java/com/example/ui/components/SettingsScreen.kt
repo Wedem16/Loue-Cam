@@ -26,6 +26,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.KeyboardArrowLeft
 import androidx.compose.material.icons.automirrored.outlined.KeyboardArrowRight
+import androidx.compose.material.icons.automirrored.outlined.VolumeOff
 import androidx.compose.material.icons.outlined.AspectRatio
 import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.Bolt
@@ -48,7 +49,6 @@ import androidx.compose.material.icons.outlined.Timer
 import androidx.compose.material.icons.outlined.TouchApp
 import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material.icons.outlined.VideoSettings
-import androidx.compose.material.icons.outlined.VolumeOff
 import androidx.compose.material.icons.outlined.WbSunny
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -451,7 +451,7 @@ fun SettingsScreen(
                     )
                     CardDivider()
                     SettingsSwitchRow(
-                        icon = Icons.Outlined.VolumeOff,
+                        icon = Icons.AutoMirrored.Outlined.VolumeOff,
                         title = "Mute",
                         subtitle = null,
                         checked = s.muteAudioAndShutter,

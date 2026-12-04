@@ -755,10 +755,11 @@ class Camera2Engine(
     }
 
     private fun resolveTargetVideoFpsRange(info: CameraDeviceInfo): Range<Int> {
-        val desiredFps = settingsState.videoFps.fps
+        val isSlowMoFallback = currentMode == CameraMode.MORE && currentSubMode == MoreSubMode.SLOW_MO
+        val desiredFps = if (isSlowMoFallback) 60 else settingsState.videoFps.fps
         val ranges = info.supportedAeFpsRanges
         if (ranges.isEmpty()) return Range(30, 30)
-        return if (settingsState.autoFps) {
+        return if (settingsState.autoFps && !isSlowMoFallback) {
             ranges.firstOrNull { it.lower < it.upper && it.upper == desiredFps }
                 ?: ranges.firstOrNull { it.upper <= desiredFps }
                 ?: ranges.first()
@@ -791,6 +792,22 @@ class Camera2Engine(
                 CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON
             } else {
                 CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF
+            }
+        )
+        builder.set(
+            CaptureRequest.EDGE_MODE,
+            if (!isVideo && settingsState.smartCapture) {
+                CaptureRequest.EDGE_MODE_HIGH_QUALITY
+            } else {
+                CaptureRequest.EDGE_MODE_FAST
+            }
+        )
+        builder.set(
+            CaptureRequest.NOISE_REDUCTION_MODE,
+            if (!isVideo && settingsState.smartCapture) {
+                CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY
+            } else {
+                CaptureRequest.NOISE_REDUCTION_MODE_FAST
             }
         )
 
@@ -1249,8 +1266,12 @@ class Camera2Engine(
         val fpsRange = resolveTargetVideoFpsRange(info)
         val targetFps = fpsRange.upper
 
+        val isSlowMoFallback = currentMode == CameraMode.MORE && currentSubMode == MoreSubMode.SLOW_MO
+        val isMultiVideo = currentMode == CameraMode.MORE && currentSubMode == MoreSubMode.MULTI_VIDEO
         val prefix = when {
+            isSlowMoFallback -> "OPTIC600_SLOMO"
             isTimeLapse -> "OPTIC600_TL"
+            isMultiVideo -> "OPTIC600_MULTI"
             settingsState.videoFormat == VideoFormatOption.DOLBY_VISION_HDR -> "OPTIC600_DOLBY_HDR"
             settingsState.videoFormat == VideoFormatOption.LOG_CINE_10BIT -> "OPTIC600_LOG"
             settingsState.videoFormat == VideoFormatOption.AV1_HDR -> "OPTIC600_AV1"
@@ -1377,14 +1398,23 @@ class Camera2Engine(
                 storage.discardVideoOutput(target)
             } else {
                 storage.finalizeVideoOutput(target)
+                val isSlowMoMode = isSlowMoSession ||
+                    (currentMode == CameraMode.MORE && currentSubMode == MoreSubMode.SLOW_MO)
+                val isMultiVideoMode = currentMode == CameraMode.MORE && currentSubMode == MoreSubMode.MULTI_VIDEO
                 val kind = when {
-                    isSlowMoSession -> MediaKind.SLOW_MO
+                    isSlowMoMode -> MediaKind.SLOW_MO
                     settingsState.videoFormat == VideoFormatOption.DOLBY_VISION_HDR -> MediaKind.DOLBY_HDR_VIDEO
                     else -> MediaKind.VIDEO
                 }
-                val modeTag = if (currentMode == CameraMode.PRO && proState.isVideoMode) "PRO · " else ""
+                val modeTag = when {
+                    currentMode == CameraMode.PRO && proState.isVideoMode -> "PRO · "
+                    isMultiVideoMode -> "MULTI-VIDEO · "
+                    else -> ""
+                }
                 val meta = if (isSlowMoSession) {
                     activeHighSpeedProfile?.label ?: "Slow-Mo"
+                } else if (isSlowMoMode) {
+                    "${settingsState.videoResolution.shortLabel} · 60fps Slow-Mo"
                 } else {
                     "${modeTag}${settingsState.videoResolution.shortLabel} · ${settingsState.videoFps.fps}fps · ${settingsState.videoFormat.shortLabel} · ${settingsState.videoBitrate.shortLabel}"
                 }
@@ -1443,8 +1473,15 @@ class Camera2Engine(
         return recorder.apply {
             if (includeAudio) {
                 try {
-                    setAudioSource(MediaRecorder.AudioSource.MIC)
+                    setAudioSource(
+                        if (settingsState.audioNoiseReduction) {
+                            MediaRecorder.AudioSource.VOICE_RECOGNITION
+                        } else {
+                            MediaRecorder.AudioSource.MIC
+                        }
+                    )
                 } catch (_: Exception) {
+                    runCatching { setAudioSource(MediaRecorder.AudioSource.MIC) }
                 }
             }
             setVideoSource(MediaRecorder.VideoSource.SURFACE)
@@ -1597,6 +1634,8 @@ class Camera2Engine(
             null
         }
         val scanDoc = currentMode == CameraMode.MORE && currentSubMode == MoreSubMode.SCAN_DOCUMENT
+        val underwater = currentMode == CameraMode.MORE && currentSubMode == MoreSubMode.UNDERWATER
+        val portraitBokeh = kind == MediaKind.PORTRAIT
         val effectiveFmt = effectivePhotoFormat()
         val (_, residualZoom) = if (info != null) computeHardwareAndResidualZoom(info, zoomRatio) else (1f to 1f)
         val hasPixelTransform = activeFilter != CameraFilter.ORIGINAL ||
@@ -1604,6 +1643,8 @@ class Camera2Engine(
             mirrorFront ||
             !watermark.isNullOrBlank() ||
             scanDoc ||
+            underwater ||
+            portraitBokeh ||
             residualZoom > 1.02f
 
         val location = if (settingsState.locationTagEnabled) storage.getLastKnownCoarseLocation() else null
@@ -1626,7 +1667,10 @@ class Camera2Engine(
                 watermarkText = watermark,
                 scanDocumentBoost = scanDoc,
                 photoFormat = effectiveFmt,
-                digitalZoomScale = residualZoom
+                digitalZoomScale = residualZoom,
+                context = context,
+                portraitBokeh = portraitBokeh,
+                underwaterBoost = underwater
             )
             val resolvedFmt = if (effectiveFmt == PhotoFormatOption.HEIC_HIGH_EFFICIENCY) {
                 PhotoFormatOption.WEBP_HIGH
@@ -1715,8 +1759,11 @@ class Camera2Engine(
 
     private fun choosePhotoOutputSize(info: CameraDeviceInfo?): Size {
         if (info == null) return Size(4080, 3060)
-        return if (useFullRes && info.fullResPhotoSize != null) {
+        return if (useFullRes) {
             info.fullResPhotoSize
+                ?: info.supportedJpegSizes.firstOrNull()
+                ?: info.binnedPhotoSize
+                ?: Size(1920, 1080)
         } else {
             info.binnedPhotoSize
                 ?: info.supportedJpegSizes.firstOrNull()
