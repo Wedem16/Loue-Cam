@@ -9,11 +9,13 @@ import android.view.Surface
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.ai.GeminiPhotoEnhancer
+import com.example.camera.ai.HonorAiEnhancementEngine
 import com.example.camera.engine.Camera2Engine
 import com.example.camera.engine.CameraEngineCallbacks
 import com.example.camera.model.AspectRatioOption
 import com.example.camera.model.CameraDeviceInfo
 import com.example.camera.model.CameraFilter
+import com.example.camera.model.CameraLogProfile
 import com.example.camera.model.CameraMode
 import com.example.camera.model.CameraSettingsState
 import com.example.camera.model.CameraUiState
@@ -29,7 +31,9 @@ import com.example.camera.model.MoreSubMode
 import com.example.camera.model.PhotoFormatOption
 import com.example.camera.model.ProControlsState
 import com.example.camera.model.ProFormatOption
+import com.example.camera.model.TelemetryState
 import com.example.camera.model.VideoBitrateOption
+import com.example.camera.model.VideoCaptureTelemetry
 import com.example.camera.model.VideoFormatOption
 import com.example.camera.model.VideoFpsOption
 import com.example.camera.model.VideoResolutionOption
@@ -55,6 +59,8 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
     private val _uiState = MutableStateFlow(CameraUiState())
     val uiState: StateFlow<CameraUiState> = _uiState.asStateFlow()
+
+    val telemetryFlow: StateFlow<TelemetryState> = sensorTelemetry.telemetry
 
     private val _previewAspectRatio = MutableStateFlow(3f / 4f)
     val previewAspectRatio: StateFlow<Float> = _previewAspectRatio.asStateFlow()
@@ -133,6 +139,15 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             _uiState.update { it.copy(panoramaFrameCount = count) }
         }
 
+        override fun onLongExposureProgress(remainingSec: Int, totalSec: Int) {
+            _uiState.update {
+                it.copy(
+                    longExposureRemainingSec = remainingSec,
+                    longExposureTotalSec = totalSec
+                )
+            }
+        }
+
         override fun onProcessingBanner(message: String?) {
             _uiState.update { it.copy(processingBannerText = message) }
         }
@@ -164,6 +179,10 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             }
         }
 
+        override fun onVideoTelemetryUpdated(telemetry: VideoCaptureTelemetry) {
+            _uiState.update { it.copy(liveVideoTelemetry = telemetry) }
+        }
+
         override fun onError(message: String) {
             _uiState.update { it.copy(isCapturing = false, processingBannerText = null) }
             postTransientStatus(message)
@@ -178,7 +197,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         sensorTelemetry.horizonLockEnabled = loadedSettings.horizonLockEnabled
         sensorTelemetry.cropMarginPercent = loadedSettings.eisCropMarginPercent
         _uiState.update { state ->
-            if (loadedSettings.rememberSettings) {
+            val nextState = if (loadedSettings.rememberSettings) {
                 loadPersistedSessionState(state, loadedSettings)
             } else {
                 state.copy(
@@ -186,11 +205,18 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                     isAiEnhanceEnabled = loadedSettings.autoAiEnhance
                 )
             }
+            nextState.copy(activeLogProfile = computeEffectiveLogProfile(nextState))
         }
 
+        // Note: Viewfinder reads telemetryFlow directly in graphicsLayer/overlays so sensor events
+        // never trigger full CameraScreen + AndroidView recomposition on every frame.
         viewModelScope.launch {
-            sensorTelemetry.telemetry.collect { telemetry ->
-                _uiState.update { it.copy(telemetry = telemetry) }
+            sensorTelemetry.telemetry.collect { latestTel ->
+                if (_uiState.value.showHistogram || _uiState.value.settings.levelEnabled) {
+                    _uiState.update { state ->
+                        if (state.isRecording) state else state.copy(telemetry = latestTel)
+                    }
+                }
             }
         }
         probeHardwareCapabilities()
@@ -299,7 +325,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         val state = _uiState.value
         if (state.isRecording) return
         _uiState.update {
-            it.copy(
+            val updated = it.copy(
                 activeMode = mode,
                 activeMoreSubMode = if (mode == CameraMode.MORE) {
                     if (it.activeMoreSubMode == MoreSubMode.NONE) MoreSubMode.NONE else it.activeMoreSubMode
@@ -315,6 +341,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                     false
                 }
             )
+            updated.copy(activeLogProfile = computeEffectiveLogProfile(updated))
         }
         persistSessionIfEnabled()
         if (mode != CameraMode.MORE || _uiState.value.activeMoreSubMode != MoreSubMode.NONE) {
@@ -419,7 +446,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         }
         postTransientStatus(
             if (next) {
-                "Auto AI Enhance ON (natural tone & color)"
+                "HONOR AI Enhance ON (Offline ONNX Engine)"
             } else {
                 "Auto AI Enhance OFF"
             }
@@ -498,10 +525,11 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     fun resetProControls() {
         val cam = _uiState.value.activeCamera
         _uiState.update { state ->
-            state.copy(
+            val updated = state.copy(
                 proControls = seedProDefaults(cam, ProControlsState(isVideoMode = state.proControls.isVideoMode)),
                 selectedProParamIndex = -1
             )
+            updated.copy(activeLogProfile = computeEffectiveLogProfile(updated))
         }
         persistSessionIfEnabled()
         openActiveCamera()
@@ -514,13 +542,14 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         val nextVideo = videoMode ?: !state.proControls.isVideoMode
         if (state.proControls.isVideoMode == nextVideo) return
         _uiState.update {
-            it.copy(
+            val updated = it.copy(
                 activeMode = CameraMode.PRO,
                 activeMoreSubMode = MoreSubMode.NONE,
                 proControls = it.proControls.copy(isVideoMode = nextVideo),
                 showQuickControlsDrawer = false,
                 showVideoSpecPicker = false
             )
+            updated.copy(activeLogProfile = computeEffectiveLogProfile(updated))
         }
         persistSessionIfEnabled()
         openActiveCamera()
@@ -550,8 +579,33 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         openActiveCamera()
     }
 
+    fun selectLogProfile(profile: CameraLogProfile, fromProMode: Boolean = false) {
+        _uiState.update { state ->
+            val updated = if (fromProMode || state.activeMode == CameraMode.PRO) {
+                state.copy(proControls = state.proControls.copy(logProfile = profile))
+            } else {
+                val updatedSettings = state.settings.copy(logProfile = profile)
+                if (updatedSettings.rememberSettings) persistSettings(updatedSettings)
+                state.copy(settings = updatedSettings)
+            }
+            updated.copy(activeLogProfile = computeEffectiveLogProfile(updated))
+        }
+        persistSessionIfEnabled()
+        syncLiveEngineControls()
+        postTransientStatus(
+            if (profile == CameraLogProfile.NONE) {
+                "Color Profile: Standard Rec.709"
+            } else {
+                "Log Profile Active: ${profile.label}"
+            }
+        )
+    }
+
     fun updateProControls(transform: (ProControlsState) -> ProControlsState) {
-        _uiState.update { state -> state.copy(proControls = transform(state.proControls)) }
+        _uiState.update { state ->
+            val updated = state.copy(proControls = transform(state.proControls))
+            updated.copy(activeLogProfile = computeEffectiveLogProfile(updated))
+        }
         persistSessionIfEnabled()
         syncLiveEngineControls()
     }
@@ -647,7 +701,10 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             _uiState.value.zoomRatio
         }
 
-        _uiState.update { it.copy(settings = next, zoomRatio = newZoom) }
+        _uiState.update {
+            val updated = it.copy(settings = next, zoomRatio = newZoom)
+            updated.copy(activeLogProfile = computeEffectiveLogProfile(updated))
+        }
         if (next.rememberSettings) {
             persistSettings(next)
             persistSessionIfEnabled()
@@ -811,7 +868,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 (state.activeMoreSubMode == MoreSubMode.SLOW_MO ||
                     state.activeMoreSubMode == MoreSubMode.TIME_LAPSE ||
                     state.activeMoreSubMode == MoreSubMode.MULTI_VIDEO))
-        if (isVideoMode) {
+        if (isVideoMode || state.longExposureRemainingSec > 0) {
             engine.captureStillOrMode()
             return
         }
@@ -929,82 +986,126 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     private fun autoEnhanceCapturedPhoto(originalItem: CapturedMediaItem) {
         autoEnhanceJob?.cancel()
         autoEnhanceJob = viewModelScope.launch {
-            _uiState.update { it.copy(processingBannerText = "Auto AI Enhancing (natural tone)...") }
-
-            val sourceBitmap = GeminiPhotoEnhancer.decodeScaledOrientedBitmap(
-                context = getApplication(),
-                uri = originalItem.uri
+            enhancePhotoInternal(
+                sourceUri = originalItem.uri,
+                originalItem = originalItem,
+                deleteOriginalIfSettingOff = true,
+                onComplete = {}
             )
-            if (sourceBitmap == null) {
-                _uiState.update { it.copy(processingBannerText = null) }
-                postTransientStatus("Auto AI Enhance skipped (unsupported source format)")
-                return@launch
+        }
+    }
+
+    fun enhancePhotoOffline(
+        sourceUri: Uri,
+        onComplete: (CapturedMediaItem?) -> Unit = {}
+    ) {
+        val existing = _uiState.value.capturedHistory.firstOrNull { it.uri == sourceUri }
+        viewModelScope.launch {
+            enhancePhotoInternal(
+                sourceUri = sourceUri,
+                originalItem = existing,
+                deleteOriginalIfSettingOff = false,
+                onComplete = onComplete
+            )
+        }
+    }
+
+    private suspend fun enhancePhotoInternal(
+        sourceUri: Uri,
+        originalItem: CapturedMediaItem?,
+        deleteOriginalIfSettingOff: Boolean,
+        onComplete: (CapturedMediaItem?) -> Unit
+    ) {
+        _uiState.update { it.copy(processingBannerText = "HONOR AI Engine Enhancing (Offline ONNX)...") }
+
+        val sourceBitmap = GeminiPhotoEnhancer.decodeScaledOrientedBitmap(
+            context = getApplication(),
+            uri = sourceUri,
+            maxEdgePx = 2400
+        )
+        if (sourceBitmap == null) {
+            _uiState.update { it.copy(processingBannerText = null) }
+            postTransientStatus("HONOR AI Enhance skipped (unsupported source format)")
+            onComplete(null)
+            return
+        }
+
+        val stateBefore = _uiState.value
+        val hwMax = stateBefore.activeCamera?.zoomRatioRange?.endInclusive ?: 1f
+        val digitalZoom = if (stateBefore.zoomRatio > hwMax) stateBefore.zoomRatio / hwMax else 1f
+        val result = HonorAiEnhancementEngine.enhancePhoto(
+            context = getApplication(),
+            sourceBitmap = sourceBitmap,
+            digitalZoomApplied = digitalZoom
+        )
+        if (!sourceBitmap.isRecycled) {
+            sourceBitmap.recycle()
+        }
+
+        result.onSuccess { res ->
+            val stateSnapshot = _uiState.value
+            val outputFormat = when (stateSnapshot.settings.photoFormat) {
+                PhotoFormatOption.RAW_DNG,
+                PhotoFormatOption.RAW_PLUS_JPEG -> PhotoFormatOption.JPEG_MAX
+                else -> stateSnapshot.settings.photoFormat
             }
+            val (bytes, mimeType, ext) = GeminiPhotoEnhancer.encodeBitmap(res.bitmap, outputFormat)
+            val widthOut = res.bitmap.width
+            val heightOut = res.bitmap.height
+            if (!res.bitmap.isRecycled) res.bitmap.recycle()
 
-            val result = GeminiPhotoEnhancer.editBitmapWithGemini(
-                context = getApplication(),
-                inputBitmap = sourceBitmap,
-                prompt = GeminiPhotoEnhancer.AUTO_ENHANCE_NATURAL_PROMPT
+            val location = if (stateSnapshot.settings.locationTagEnabled && stateSnapshot.hasLocationPermission) {
+                withContext(Dispatchers.IO) { storage.getLastKnownCoarseLocation() }
+            } else {
+                null
+            }
+            val saved = storage.savePhotoBytes(
+                bytes = bytes,
+                mimeType = mimeType,
+                extension = ext,
+                prefix = "OPTIC600_HONOR_AI",
+                location = location
             )
 
-            result.onSuccess { editedBitmap ->
-                val stateSnapshot = _uiState.value
-                val outputFormat = when (stateSnapshot.settings.photoFormat) {
-                    PhotoFormatOption.RAW_DNG,
-                    PhotoFormatOption.RAW_PLUS_JPEG -> PhotoFormatOption.JPEG_MAX
-                    else -> stateSnapshot.settings.photoFormat
+            if (saved != null) {
+                val (uri, fileName) = saved
+                val keepOriginal = !deleteOriginalIfSettingOff || _uiState.value.settings.keepOriginalWithAi
+                if (!keepOriginal && originalItem != null) {
+                    storage.deleteMediaUri(originalItem.uri)
                 }
-                val (bytes, mimeType, ext) = GeminiPhotoEnhancer.encodeBitmap(editedBitmap, outputFormat)
-                val location = if (stateSnapshot.settings.locationTagEnabled && stateSnapshot.hasLocationPermission) {
-                    withContext(Dispatchers.IO) { storage.getLastKnownCoarseLocation() }
-                } else {
-                    null
-                }
-                val saved = storage.savePhotoBytes(
-                    bytes = bytes,
-                    mimeType = mimeType,
-                    extension = ext,
-                    prefix = "OPTIC600_AI",
-                    location = location
+                val aiItem = CapturedMediaItem(
+                    uri = uri,
+                    fileName = fileName,
+                    kind = MediaKind.AI_EDIT,
+                    timestampMs = System.currentTimeMillis(),
+                    metadataSummary = "${widthOut}×${heightOut} · HONOR AI (${res.scene.label}) · ${ext.uppercase()}",
+                    isVideo = false,
+                    pairedOriginalUri = if (keepOriginal) (originalItem?.pairedOriginalUri ?: sourceUri) else null,
+                    aiEnhancementSummary = res.summary
                 )
-
-                if (saved != null) {
-                    val (uri, fileName) = saved
-                    val keepOriginal = _uiState.value.settings.keepOriginalWithAi
-                    if (!keepOriginal) {
-                        storage.deleteMediaUri(originalItem.uri)
+                _uiState.update { state ->
+                    val baseHistory = if (keepOriginal || originalItem == null) {
+                        state.capturedHistory
+                    } else {
+                        state.capturedHistory.filterNot { it.uri == originalItem.uri }
                     }
-                    val aiItem = CapturedMediaItem(
-                        uri = uri,
-                        fileName = fileName,
-                        kind = MediaKind.AI_EDIT,
-                        timestampMs = System.currentTimeMillis(),
-                        metadataSummary = "Auto AI Enhance · Natural Tone & Color (${ext.uppercase()})",
-                        isVideo = false
+                    state.copy(
+                        latestMedia = aiItem,
+                        capturedHistory = (listOf(aiItem) + baseHistory).take(24),
+                        processingBannerText = null
                     )
-                    _uiState.update { state ->
-                        val baseHistory = if (keepOriginal) {
-                            state.capturedHistory
-                        } else {
-                            state.capturedHistory.filterNot { it.uri == originalItem.uri }
-                        }
-                        state.copy(
-                            latestMedia = aiItem,
-                            capturedHistory = (listOf(aiItem) + baseHistory).take(24),
-                            processingBannerText = null
-                        )
-                    }
-                    postTransientStatus("Auto AI Enhanced: $fileName")
-                } else {
-                    _uiState.update { it.copy(processingBannerText = null) }
-                    postTransientStatus("Auto AI Enhance save failed — kept original photo")
                 }
-            }.onFailure { err ->
+                postTransientStatus("HONOR AI Enhanced: ${res.scene.label} (${res.processingTimeMs}ms)")
+                onComplete(aiItem)
+            } else {
                 _uiState.update { it.copy(processingBannerText = null) }
-                postTransientStatus(
-                    "Auto AI Enhance unavailable: ${err.localizedMessage ?: "connection error"}"
-                )
+                postTransientStatus("HONOR AI save failed — preserved original photo")
+                onComplete(null)
             }
+        }.onFailure { err ->
+            _uiState.update { it.copy(processingBannerText = null) }
+            postTransientStatus("HONOR AI failed: ${err.localizedMessage ?: "unknown error"}")
+            onComplete(null)
         }
     }
 
@@ -1034,6 +1135,21 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    private fun computeEffectiveLogProfile(state: CameraUiState): CameraLogProfile {
+        if (state.activeMode == CameraMode.PRO && state.proControls.logProfile != CameraLogProfile.NONE) {
+            return state.proControls.logProfile
+        }
+        if (state.settings.logProfile != CameraLogProfile.NONE) {
+            return state.settings.logProfile
+        }
+        val isVideo = state.activeMode == CameraMode.VIDEO ||
+            (state.activeMode == CameraMode.PRO && state.proControls.isVideoMode)
+        if (isVideo && state.settings.videoFormat == VideoFormatOption.LOG_CINE_10BIT) {
+            return CameraLogProfile.HONOR_MAGIC_LOG
+        }
+        return CameraLogProfile.NONE
+    }
+
     private fun seedProDefaults(
         camera: CameraDeviceInfo?,
         existing: ProControlsState
@@ -1050,11 +1166,12 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         val midShutter = camera.exposureTimeRangeNs?.let {
             20_000_000L.coerceIn(it.lower, it.upper)
         } ?: existing.shutterTimeNs
+        // Support up to 30 seconds manual shutter across all cameras via computational stacking
         val resolvedShutter = if (existing.isAutoShutter) {
             midShutter
         } else {
-            camera.exposureTimeRangeNs?.let { existing.shutterTimeNs.coerceIn(it.lower, it.upper) }
-                ?: existing.shutterTimeNs
+            val minExp = camera.exposureTimeRangeNs?.lower ?: 50_000L
+            existing.shutterTimeNs.coerceIn(minExp, 30_000_000_000L)
         }
 
         val defaultFocus = (camera.minFocusDistance * 0.25f).coerceAtLeast(0f)
@@ -1104,6 +1221,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             .putBoolean("pro_auto_focus", pro.isAutoFocus)
             .putBoolean("pro_auto_wb", pro.isAutoWb)
             .putString("pro_format", pro.format.name)
+            .putString("pro_log_profile", pro.logProfile.name)
             .apply()
     }
 
@@ -1129,7 +1247,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 MeteringMode.valueOf(prefs.getString("pro_metering", MeteringMode.MATRIX.name)!!)
             }.getOrDefault(MeteringMode.MATRIX),
             iso = prefs.getInt("pro_iso", 200),
-            shutterTimeNs = prefs.getLong("pro_shutter_ns", 20_000_000L),
+            shutterTimeNs = prefs.getLong("pro_shutter_ns", 20_000_000L).coerceIn(50_000L, 30_000_000_000L),
             focusDistance = prefs.getFloat("pro_focus_dist", 0f),
             whiteBalanceKelvin = prefs.getInt("pro_wb_kelvin", 5200).coerceIn(2500, 8500),
             exposureCompSteps = prefs.getInt("pro_ev_steps", 0),
@@ -1139,7 +1257,10 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             isAutoWb = prefs.getBoolean("pro_auto_wb", true),
             format = runCatching {
                 ProFormatOption.valueOf(prefs.getString("pro_format", ProFormatOption.JPG.name)!!)
-            }.getOrDefault(ProFormatOption.JPG)
+            }.getOrDefault(ProFormatOption.JPG),
+            logProfile = runCatching {
+                CameraLogProfile.valueOf(prefs.getString("pro_log_profile", CameraLogProfile.NONE.name)!!)
+            }.getOrDefault(CameraLogProfile.NONE)
         )
         val savedZoom = prefs.getFloat("session_zoom_ratio", 1.0f).coerceIn(0.7f, 30.0f)
 
@@ -1168,10 +1289,13 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             .putBoolean("status_filter", s.customizeStatusBarShowFilter)
             .putBoolean("auto_lens", s.autoLensSwitching)
             .putString("ai_action", s.aiButtonAction)
+            .putBoolean("gpu_accel", s.gpuAccelerationEnabled)
+            .putBoolean("sustained_perf", s.sustainedPerformanceEnabled)
             .putString("photo_aspect", s.photoAspectRatio.name)
             .putString("photo_format", s.photoFormat.name)
             .putInt("focal_mm", s.focalLengthMm)
             .putBoolean("smart_capture", s.smartCapture)
+            .putBoolean("realistic_hdr", s.realisticHdrFusion)
             .putBoolean("recommend_filters", s.recommendFilters)
             .putBoolean("auto_ai_enhance", s.autoAiEnhance)
             .putBoolean("keep_orig_ai", s.keepOriginalWithAi)
@@ -1180,6 +1304,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             .putString("vid_format", s.videoFormat.name)
             .putString("vid_bitrate", s.videoBitrate.name)
             .putString("vid_aspect", s.videoAspectRatio.name)
+            .putString("log_profile", s.logProfile.name)
             .putBoolean("auto_fps", s.autoFps)
             .putBoolean("lock_wb", s.lockWhiteBalance)
             .putBoolean("eff_format", s.efficientVideoFormat)
@@ -1210,6 +1335,8 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             customizeStatusBarShowFilter = prefs.getBoolean("status_filter", true),
             autoLensSwitching = prefs.getBoolean("auto_lens", true),
             aiButtonAction = prefs.getString("ai_action", "AI Enhance") ?: "AI Enhance",
+            gpuAccelerationEnabled = prefs.getBoolean("gpu_accel", true),
+            sustainedPerformanceEnabled = prefs.getBoolean("sustained_perf", true),
             photoAspectRatio = runCatching {
                 AspectRatioOption.valueOf(prefs.getString("photo_aspect", AspectRatioOption.RATIO_4_3.name)!!)
             }.getOrDefault(AspectRatioOption.RATIO_4_3),
@@ -1218,6 +1345,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             }.getOrDefault(PhotoFormatOption.JPEG_STANDARD),
             focalLengthMm = prefs.getInt("focal_mm", 23),
             smartCapture = prefs.getBoolean("smart_capture", true),
+            realisticHdrFusion = prefs.getBoolean("realistic_hdr", true),
             recommendFilters = prefs.getBoolean("recommend_filters", true),
             autoAiEnhance = prefs.getBoolean("auto_ai_enhance", true),
             keepOriginalWithAi = prefs.getBoolean("keep_orig_ai", true),
@@ -1236,6 +1364,9 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             videoAspectRatio = runCatching {
                 AspectRatioOption.valueOf(prefs.getString("vid_aspect", AspectRatioOption.RATIO_16_9.name)!!)
             }.getOrDefault(AspectRatioOption.RATIO_16_9),
+            logProfile = runCatching {
+                CameraLogProfile.valueOf(prefs.getString("log_profile", CameraLogProfile.NONE.name)!!)
+            }.getOrDefault(CameraLogProfile.NONE),
             autoFps = prefs.getBoolean("auto_fps", false),
             lockWhiteBalance = prefs.getBoolean("lock_wb", false),
             efficientVideoFormat = prefs.getBoolean("eff_format", false),

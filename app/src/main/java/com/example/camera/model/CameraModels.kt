@@ -181,6 +181,64 @@ enum class CameraFilter(val label: String, val swatchHex: Long) {
     NOIR("Noir", 0xFF454950)
 }
 
+enum class CameraLogProfile(
+    val label: String,
+    val shortLabel: String,
+    val description: String,
+    val chromaRetention: Float,
+    val swatchHex: Long
+) {
+    NONE(
+        label = "Standard (Rec.709)",
+        shortLabel = "REC.709",
+        description = "Standard contrast curve ready for sharing",
+        chromaRetention = 1.0f,
+        swatchHex = 0xFF9EA4AD
+    ),
+    APPLE_LOG(
+        label = "Apple Log (iPhone Pro)",
+        shortLabel = "Apple Log",
+        description = "Wide-latitude iPhone Pro logarithmic curve preserving 14+ stops",
+        chromaRetention = 0.78f,
+        swatchHex = 0xFFE5A93C
+    ),
+    HONOR_MAGIC_LOG(
+        label = "HONOR Magic-Log",
+        shortLabel = "Magic-Log",
+        description = "HONOR flat wide-gamut curve for clean highlight roll-off",
+        chromaRetention = 0.82f,
+        swatchHex = 0xFFF7A900
+    ),
+    SONY_SLOG3(
+        label = "Sony S-Log3 Cine",
+        shortLabel = "S-Log3",
+        description = "Cinema flat log curve with deep shadow latitude",
+        chromaRetention = 0.74f,
+        swatchHex = 0xFF56B4E9
+    ),
+    ARRI_LOGC4(
+        label = "ARRI LogC4 Film",
+        shortLabel = "LogC4",
+        description = "Filmic log response with balanced midtones and highlights",
+        chromaRetention = 0.76f,
+        swatchHex = 0xFF7FD1AE
+    ),
+    CANON_CLOG2(
+        label = "Canon C-Log2",
+        shortLabel = "C-Log2",
+        description = "Organic cinema log with skin-accurate color gradation",
+        chromaRetention = 0.80f,
+        swatchHex = 0xFFEC7A62
+    ),
+    HLG_LOG(
+        label = "Hybrid Log-Gamma (HLG)",
+        shortLabel = "HLG",
+        description = "Broadcast HDR curve compatible across SDR and HDR displays",
+        chromaRetention = 0.94f,
+        swatchHex = 0xFF9B8CFF
+    )
+}
+
 enum class PhotoFormatOption(
     val label: String,
     val shortLabel: String,
@@ -346,6 +404,8 @@ data class CameraDeviceInfo(
     val supportedAeFpsRanges: List<Range<Int>>,
     val supportedVideoProfiles: List<VideoProfileConfig>,
     val supportedHighSpeedProfiles: List<HighSpeedProfileConfig>,
+    val supportedVideoFpsBySize: Map<String, List<Int>> = emptyMap(),
+    val availableVideoStabilizationModes: List<Int> = emptyList(),
     val isoRange: Range<Int>?,
     val exposureTimeRangeNs: Range<Long>?,
     val minFocusDistance: Float,
@@ -355,6 +415,16 @@ data class CameraDeviceInfo(
     val exposureCompStep: Float,
     val referenceSpec: Honor600SensorSpec
 ) {
+    fun maxSupportedFpsForSize(width: Int, height: Int): Int {
+        val exact = supportedVideoFpsBySize["${width}x${height}"]
+            ?: supportedVideoFpsBySize["${height}x${width}"]
+        if (!exact.isNullOrEmpty()) return exact.max()
+        val matchingProfile = supportedVideoProfiles.filter {
+            (it.size.width == width && it.size.height == height) ||
+                (it.size.width == height && it.size.height == width)
+        }.maxOfOrNull { it.targetFps }
+        return matchingProfile ?: 30
+    }
     val canUseFullResToggle: Boolean
         get() = fullResPhotoSize != null &&
             binnedPhotoSize != null &&
@@ -373,7 +443,8 @@ data class ProControlsState(
     val isAutoShutter: Boolean = true,
     val isAutoFocus: Boolean = true,
     val isAutoWb: Boolean = true,
-    val format: ProFormatOption = ProFormatOption.JPG
+    val format: ProFormatOption = ProFormatOption.JPG,
+    val logProfile: CameraLogProfile = CameraLogProfile.NONE
 )
 
 data class CameraSettingsState(
@@ -384,11 +455,14 @@ data class CameraSettingsState(
     val customizeStatusBarShowFilter: Boolean = true,
     val autoLensSwitching: Boolean = true,
     val aiButtonAction: String = "AI Enhance",
+    val gpuAccelerationEnabled: Boolean = true,
+    val sustainedPerformanceEnabled: Boolean = true,
     // Photo
     val photoAspectRatio: AspectRatioOption = AspectRatioOption.RATIO_4_3,
     val photoFormat: PhotoFormatOption = PhotoFormatOption.JPEG_STANDARD,
     val focalLengthMm: Int = 23,
     val smartCapture: Boolean = true,
+    val realisticHdrFusion: Boolean = true,
     val recommendFilters: Boolean = true,
     val autoAiEnhance: Boolean = true,
     val keepOriginalWithAi: Boolean = true,
@@ -398,6 +472,7 @@ data class CameraSettingsState(
     val videoFormat: VideoFormatOption = VideoFormatOption.DOLBY_VISION_HDR,
     val videoBitrate: VideoBitrateOption = VideoBitrateOption.MBPS_60,
     val videoAspectRatio: AspectRatioOption = AspectRatioOption.RATIO_16_9,
+    val logProfile: CameraLogProfile = CameraLogProfile.NONE,
     val autoFps: Boolean = false,
     val lockWhiteBalance: Boolean = false,
     val efficientVideoFormat: Boolean = false,
@@ -449,13 +524,28 @@ enum class MediaKind(val badge: String) {
     AI_EDIT("AI EDIT")
 }
 
+data class VideoCaptureTelemetry(
+    val requestedFps: Int = 30,
+    val measuredFps: Float = 0f,
+    val droppedFrames: Int = 0,
+    val totalFrames: Int = 0,
+    val droppedPercent: Float = 0f,
+    val startupLatencyMs: Long = 0L,
+    val avSyncDriftMs: Long = 0L,
+    val encoderName: String = "",
+    val thermalStatusLabel: String = "Nominal",
+    val isHardwareAccelerated: Boolean = true
+)
+
 data class CapturedMediaItem(
     val uri: Uri,
     val fileName: String,
     val kind: MediaKind,
     val timestampMs: Long,
     val metadataSummary: String,
-    val isVideo: Boolean = false
+    val isVideo: Boolean = false,
+    val pairedOriginalUri: Uri? = null,
+    val aiEnhancementSummary: String? = null
 )
 
 data class FocusReticleState(
@@ -479,6 +569,7 @@ data class CameraUiState(
     val isAiEnhanceEnabled: Boolean = true,
     val isFilmLutEnabled: Boolean = false,
     val activeFilter: CameraFilter = CameraFilter.ORIGINAL,
+    val activeLogProfile: CameraLogProfile = CameraLogProfile.NONE,
     val showFilterStrip: Boolean = false,
     val showQuickControlsDrawer: Boolean = false,
     val showVideoSpecPicker: Boolean = false,
@@ -498,8 +589,11 @@ data class CameraUiState(
     val isRecording: Boolean = false,
     val recordingElapsedMs: Long = 0L,
     val isScreenDimmedForRecording: Boolean = false,
+    val liveVideoTelemetry: VideoCaptureTelemetry = VideoCaptureTelemetry(),
     val isCapturing: Boolean = false,
     val countdownRemainingSec: Int = 0,
+    val longExposureRemainingSec: Int = 0,
+    val longExposureTotalSec: Int = 0,
     val burstCount: Int = 0,
     val panoramaFrameCount: Int = 0,
     val processingBannerText: String? = null,

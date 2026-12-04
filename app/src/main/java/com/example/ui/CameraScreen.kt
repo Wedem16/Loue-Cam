@@ -1,6 +1,7 @@
 package com.example.ui
 
 import android.Manifest
+import android.app.Activity
 import android.content.Context
 import android.content.pm.PackageManager
 import android.graphics.ColorMatrixColorFilter
@@ -8,6 +9,7 @@ import android.graphics.Matrix
 import android.graphics.RectF
 import android.graphics.SurfaceTexture
 import android.os.Build
+import android.os.PowerManager
 import android.util.Size
 import android.view.Surface
 import android.view.TextureView
@@ -81,9 +83,11 @@ import com.example.R
 import com.example.ai.AiPhotoEditorViewModel
 import com.example.camera.model.AspectRatioOption
 import com.example.camera.model.CameraFilter
+import com.example.camera.model.CameraLogProfile
 import com.example.camera.model.CameraMode
 import com.example.camera.model.CameraUiState
 import com.example.camera.model.MoreSubMode
+import com.example.camera.processing.CameraLogEngine
 import com.example.camera.processing.ImageProcessingPipeline
 import com.example.camera.viewmodel.CameraViewModel
 import com.example.ui.components.AiPhotoEditorSheet
@@ -182,6 +186,27 @@ fun CameraScreen(
         }
     }
 
+    DisposableEffect(uiState.settings.sustainedPerformanceEnabled, context) {
+        val activity = context as? Activity
+        val powerManager = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N &&
+            activity != null &&
+            powerManager?.isSustainedPerformanceModeSupported == true
+        ) {
+            runCatching {
+                activity.window.setSustainedPerformanceMode(uiState.settings.sustainedPerformanceEnabled)
+            }
+        }
+        onDispose {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N &&
+                activity != null &&
+                powerManager?.isSustainedPerformanceModeSupported == true
+            ) {
+                runCatching { activity.window.setSustainedPerformanceMode(false) }
+            }
+        }
+    }
+
     if (uiState.showSettingsScreen) {
         SettingsScreen(
             uiState = uiState,
@@ -192,6 +217,7 @@ fun CameraScreen(
             onSetVideoResFps = viewModel::setVideoResolutionAndFps,
             onSetVideoFormat = viewModel::setVideoFormat,
             onSetVideoBitrate = viewModel::setVideoBitrate,
+            onSelectLogProfile = { profile -> viewModel.selectLogProfile(profile, fromProMode = false) },
             onToggleOis = viewModel::setOisEnabled,
             onRequestLocationTag = {
                 if (!hasPermission(context, Manifest.permission.ACCESS_COARSE_LOCATION)) {
@@ -388,6 +414,7 @@ fun CameraScreen(
             onSelectResFps = viewModel::setVideoResolutionAndFps,
             onSelectFormat = viewModel::setVideoFormat,
             onSelectBitrate = viewModel::setVideoBitrate,
+            onSelectLogProfile = { profile -> viewModel.selectLogProfile(profile, fromProMode = false) },
             onToggleOis = { viewModel.setOisEnabled(!uiState.settings.oisEnabled) },
             onToggleEis = { viewModel.updateSettings { it.copy(eisEnabled = !it.eisEnabled) } },
             onToggleHorizonLock = {
@@ -412,6 +439,7 @@ fun CameraScreen(
     if (uiState.showQuickPreviewSheet) {
         QuickPreviewSheet(
             uiState = uiState,
+            onEnhanceOffline = { uri, done -> viewModel.enhancePhotoOffline(uri, done) },
             onOpenAiEditor = { uri -> viewModel.openAiEditor(uri) },
             onDismiss = { viewModel.setQuickPreviewSheetVisible(false) }
         )
@@ -453,10 +481,21 @@ private fun CameraViewfinderArea(
     val latestZoomRatio by rememberUpdatedState(uiState.zoomRatio)
     var textureViewRef by remember { mutableStateOf<TextureView?>(null) }
 
-    LaunchedEffect(uiState.activeMode, uiState.proControls.isVideoMode, uiState.showHistogram, textureViewRef) {
+    var lastAppliedTransformKey by remember { mutableStateOf("") }
+    val liveTelemetry by viewModel.telemetryFlow.collectAsStateWithLifecycle()
+
+    LaunchedEffect(
+        uiState.activeMode,
+        uiState.proControls.isVideoMode,
+        uiState.showHistogram,
+        uiState.isRecording,
+        textureViewRef
+    ) {
+        // Never stall the GL/Surface queue with TextureView.getBitmap during active video recording
         val sampleVideoHistogram = uiState.activeMode == CameraMode.PRO &&
             uiState.proControls.isVideoMode &&
-            uiState.showHistogram
+            uiState.showHistogram &&
+            !uiState.isRecording
         if (!sampleVideoHistogram) return@LaunchedEffect
         while (true) {
             val tv = textureViewRef
@@ -467,23 +506,51 @@ private fun CameraViewfinderArea(
                     bmp.recycle()
                 }
             }
-            kotlinx.coroutines.delay(220L)
+            kotlinx.coroutines.delay(250L)
         }
     }
 
-    val liveFilterEffect = remember(uiState.activeFilter, isUnderwater) {
-        if ((uiState.activeFilter != CameraFilter.ORIGINAL || isUnderwater) &&
-            Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
-        ) {
+    val activeLogProfile = uiState.activeLogProfile
+    val hdrRollOffPreview = uiState.isPhotoHdrEnabled && uiState.settings.realisticHdrFusion && !isVideo
+    val liveFilterEffect = remember(
+        uiState.activeFilter,
+        isUnderwater,
+        activeLogProfile,
+        uiState.settings.gpuAccelerationEnabled,
+        hdrRollOffPreview
+    ) {
+        val hasVisualEffect = uiState.activeFilter != CameraFilter.ORIGINAL ||
+            isUnderwater ||
+            activeLogProfile != CameraLogProfile.NONE ||
+            hdrRollOffPreview
+        if (!hasVisualEffect) {
+            null
+        } else {
             val matrix = ImageProcessingPipeline.colorMatrixForFilter(uiState.activeFilter)
             if (isUnderwater) {
                 matrix.postConcat(ImageProcessingPipeline.underwaterColorMatrix())
             }
-            android.graphics.RenderEffect
-                .createColorFilterEffect(ColorMatrixColorFilter(matrix))
-                .asComposeRenderEffect()
-        } else {
-            null
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && uiState.settings.gpuAccelerationEnabled) {
+                val shader = CameraLogEngine.createAgslPreviewShader(
+                    profile = activeLogProfile,
+                    realisticHdrRollOff = hdrRollOffPreview,
+                    colorMatrixValues = matrix.array
+                )
+                android.graphics.RenderEffect
+                    .createRuntimeShaderEffect(shader, "inputShader")
+                    .asComposeRenderEffect()
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                (uiState.activeFilter != CameraFilter.ORIGINAL || isUnderwater || activeLogProfile != CameraLogProfile.NONE)
+            ) {
+                if (activeLogProfile != CameraLogProfile.NONE) {
+                    matrix.postConcat(CameraLogEngine.previewColorMatrixForLog(activeLogProfile))
+                }
+                android.graphics.RenderEffect
+                    .createColorFilterEffect(ColorMatrixColorFilter(matrix))
+                    .asComposeRenderEffect()
+            } else {
+                null
+            }
         }
     }
 
@@ -613,24 +680,29 @@ private fun CameraViewfinderArea(
                             textureViewRef = textureView
                         }
                         if (textureView.width > 0 && textureView.height > 0) {
-                            configureTextureTransform(
-                                textureView = textureView,
-                                viewWidth = textureView.width,
-                                viewHeight = textureView.height,
-                                bufferSize = previewSize,
-                                sensorOrientationDeg = sensorOrientationDeg,
-                                displayRotation = displayRotation
-                            )
+                            val key = "${textureView.width}x${textureView.height}_${previewSize.width}x${previewSize.height}_${sensorOrientationDeg}_$displayRotation"
+                            if (key != lastAppliedTransformKey) {
+                                lastAppliedTransformKey = key
+                                configureTextureTransform(
+                                    textureView = textureView,
+                                    viewWidth = textureView.width,
+                                    viewHeight = textureView.height,
+                                    bufferSize = previewSize,
+                                    sensorOrientationDeg = sensorOrientationDeg,
+                                    displayRotation = displayRotation
+                                )
+                            }
                         }
                     },
                     modifier = Modifier
                         .fillMaxSize()
                         .graphicsLayer {
+                            val t = liveTelemetry
                             scaleX = previewScale
                             scaleY = previewScale
-                            translationX = uiState.telemetry.eisOffsetX * size.width
-                            translationY = uiState.telemetry.eisOffsetY * size.height
-                            rotationZ = uiState.telemetry.horizonCompensationDeg
+                            translationX = t.eisOffsetX * size.width
+                            translationY = t.eisOffsetY * size.height
+                            rotationZ = t.horizonCompensationDeg
                             if (liveFilterEffect != null) {
                                 renderEffect = liveFilterEffect
                             }
@@ -661,8 +733,29 @@ private fun CameraViewfinderArea(
                         isEisActive = uiState.settings.eisEnabled,
                         isHorizonLockActive = uiState.settings.horizonLockEnabled,
                         eisCropMarginPercent = uiState.settings.eisCropMarginPercent,
-                        telemetry = uiState.telemetry,
+                        telemetry = liveTelemetry,
                         focusReticle = uiState.focusReticle
+                    )
+                }
+
+                // Compact Live Video Frame Rate & Drop Rate HUD during active recording
+                if (uiState.isRecording && uiState.liveVideoTelemetry.measuredFps > 0f) {
+                    val vt = uiState.liveVideoTelemetry
+                    val fpsTxt = String.format(java.util.Locale.US, "%.1f fps", vt.measuredFps)
+                    val dropTxt = String.format(java.util.Locale.US, "%.1f%% drop", vt.droppedPercent)
+                    val accelTxt = if (vt.isHardwareAccelerated) "HW" else "SW"
+                    Text(
+                        text = "$fpsTxt · $dropTxt · $accelTxt · ${vt.thermalStatusLabel}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = CrispOffWhite,
+                        modifier = Modifier
+                            .align(Alignment.BottomStart)
+                            .padding(10.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(Color(0xA6000000))
+                            .border(1.dp, StudioAmber.copy(alpha = 0.55f), RoundedCornerShape(8.dp))
+                            .padding(horizontal = 8.dp, vertical = 4.dp)
+                            .testTag("video_live_fps_badge")
                     )
                 }
             }
@@ -694,6 +787,42 @@ private fun CameraViewfinderArea(
             }
         }
 
+        // Active Log profile & GPU badge pill when Log curve is enabled
+        if (uiState.activeLogProfile != CameraLogProfile.NONE) {
+            val padTop = if (uiState.activeMode == CameraMode.PRO) 58.dp else 10.dp
+            Text(
+                text = "${uiState.activeLogProfile.shortLabel}${if (uiState.settings.gpuAccelerationEnabled) " · GPU" else ""}",
+                style = MaterialTheme.typography.labelSmall,
+                color = StudioAmber,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(top = padTop)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(Color(0xA6000000))
+                    .border(1.dp, StudioAmber.copy(alpha = 0.6f), RoundedCornerShape(12.dp))
+                    .padding(horizontal = 10.dp, vertical = 4.dp)
+                    .testTag("viewfinder_log_gpu_badge")
+            )
+        }
+
+        // Active 30s Long Exposure Progress Pill
+        if (uiState.longExposureRemainingSec > 0) {
+            Text(
+                text = "EXPOSING ${uiState.longExposureRemainingSec}s / ${uiState.longExposureTotalSec}s · Tap shutter to save now",
+                style = MaterialTheme.typography.labelMedium,
+                color = CrispOffWhite,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(Color(0xC8141418))
+                    .border(1.dp, StudioAmber, RoundedCornerShape(14.dp))
+                    .padding(horizontal = 14.dp, vertical = 8.dp)
+                    .testTag("viewfinder_long_exposure_overlay")
+            )
+        }
+
         // Pro Mode Overlay (Screenshot 8)
         if (uiState.activeMode == CameraMode.PRO) {
             Box(
@@ -715,6 +844,7 @@ private fun CameraViewfinderArea(
                 uiState = uiState,
                 onSelectParam = viewModel::setSelectedProParamIndex,
                 onUpdatePro = viewModel::updateProControls,
+                onSelectLog = { profile -> viewModel.selectLogProfile(profile, fromProMode = true) },
                 onToggleProVideo = { isVid -> viewModel.toggleProVideoMode(isVid) },
                 onResetPro = viewModel::resetProControls,
                 onOpenDiagnostics = { viewModel.setDiagnosticsSheetVisible(true) }

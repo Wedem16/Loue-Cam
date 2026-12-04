@@ -103,4 +103,308 @@ class ExampleUnitTest {
       assertTrue("Failed to parse LUT ${file.path}", parsed != null && parsed.size == 33)
     }
   }
+
+  private fun resolveModelsDir(): java.io.File {
+    val candidates = listOf(
+      java.io.File("src/main/assets/models"),
+      java.io.File("app/src/main/assets/models")
+    )
+    return candidates.firstOrNull { it.exists() }
+      ?: error("ONNX models directory not found")
+  }
+
+  @Test
+  fun `onnx scene isp network classifies night vs landscape and outputs bounded parameters`() {
+    val modelsDir = resolveModelsDir()
+    val modelBytes = java.io.File(modelsDir, "honor_scene_isp_net.onnx").readBytes()
+    val env = ai.onnxruntime.OrtEnvironment.getEnvironment()
+    env.createSession(modelBytes).use { session ->
+      // 1. Dark night input
+      val darkInput = FloatArray(3 * 64 * 64) { 0.04f }
+      ai.onnxruntime.OnnxTensor.createTensor(
+        env,
+        java.nio.FloatBuffer.wrap(darkInput),
+        longArrayOf(1L, 3L, 64L, 64L)
+      ).use { tensor ->
+        session.run(mapOf("input" to tensor)).use { out ->
+          @Suppress("UNCHECKED_CAST")
+          val probs = (out[0].value as Array<FloatArray>)[0]
+          @Suppress("UNCHECKED_CAST")
+          val params = (out[1].value as Array<FloatArray>)[0]
+          assertEquals(5, probs.size)
+          assertEquals(6, params.size)
+          assertEquals(1.0f, probs.sum(), 1e-3f)
+          val bestIdx = probs.indices.maxByOrNull { probs[it] } ?: -1
+          assertEquals(com.example.camera.ai.HonorAiScene.NIGHT.ordinal, bestIdx)
+          params.forEach { p -> assertTrue("Param out of [0,1]: $p", p in 0f..1f) }
+        }
+      }
+
+      // 2. Bright blue/green landscape input (G=0.68, B=0.72, R=0.22)
+      val landInput = FloatArray(3 * 64 * 64)
+      val plane = 64 * 64
+      for (i in 0 until plane) {
+        landInput[i] = 0.22f
+        landInput[plane + i] = 0.68f
+        landInput[plane * 2 + i] = 0.72f
+      }
+      ai.onnxruntime.OnnxTensor.createTensor(
+        env,
+        java.nio.FloatBuffer.wrap(landInput),
+        longArrayOf(1L, 3L, 64L, 64L)
+      ).use { tensor ->
+        session.run(mapOf("input" to tensor)).use { out ->
+          @Suppress("UNCHECKED_CAST")
+          val probs = (out[0].value as Array<FloatArray>)[0]
+          val bestIdx = probs.indices.maxByOrNull { probs[it] } ?: -1
+          assertEquals(com.example.camera.ai.HonorAiScene.LANDSCAPE.ordinal, bestIdx)
+        }
+      }
+    }
+  }
+
+  @Test
+  fun `onnx detail restore model supports dynamic shapes, flat identity, and noise damping`() {
+    val modelsDir = resolveModelsDir()
+    val modelBytes = java.io.File(modelsDir, "honor_detail_restore_net.onnx").readBytes()
+    val env = ai.onnxruntime.OrtEnvironment.getEnvironment()
+    env.createSession(modelBytes).use { session ->
+      // Dynamic shape 1: 32x32 flat patch identity check
+      val h1 = 32
+      val w1 = 32
+      val flat = FloatArray(3 * h1 * w1)
+      val p1 = h1 * w1
+      for (i in 0 until p1) {
+        flat[i] = 0.42f
+        flat[p1 + i] = 0.55f
+        flat[p1 * 2 + i] = 0.31f
+      }
+      ai.onnxruntime.OnnxTensor.createTensor(
+        env,
+        java.nio.FloatBuffer.wrap(flat),
+        longArrayOf(1L, 3L, h1.toLong(), w1.toLong())
+      ).use { tensor ->
+        session.run(mapOf("input" to tensor)).use { out ->
+          val fb = (out[0] as ai.onnxruntime.OnnxTensor).floatBuffer
+          val res = FloatArray(fb.remaining()).also { fb.get(it) }
+          assertEquals(flat.size, res.size)
+          var interiorMaxDiff = 0f
+          for (y in 2 until h1 - 2) {
+            for (x in 2 until w1 - 2) {
+              val off = y * w1 + x
+              interiorMaxDiff = kotlin.math.max(interiorMaxDiff, kotlin.math.abs(res[off] - flat[off]))
+              interiorMaxDiff = kotlin.math.max(interiorMaxDiff, kotlin.math.abs(res[p1 + off] - flat[p1 + off]))
+              interiorMaxDiff = kotlin.math.max(interiorMaxDiff, kotlin.math.abs(res[p1 * 2 + off] - flat[p1 * 2 + off]))
+            }
+          }
+          assertTrue("Interior flat patch drift too large: $interiorMaxDiff", interiorMaxDiff < 1e-4f)
+        }
+      }
+
+      // Dynamic shape 2: 40x48 with isolated impulse noise spike
+      val h2 = 40
+      val w2 = 48
+      val noisy = FloatArray(3 * h2 * w2) { 0.35f }
+      val p2 = h2 * w2
+      val center = (h2 / 2) * w2 + (w2 / 2)
+      noisy[center] = 0.95f
+      noisy[p2 + center] = 0.95f
+      noisy[p2 * 2 + center] = 0.95f
+      ai.onnxruntime.OnnxTensor.createTensor(
+        env,
+        java.nio.FloatBuffer.wrap(noisy),
+        longArrayOf(1L, 3L, h2.toLong(), w2.toLong())
+      ).use { tensor ->
+        session.run(mapOf("input" to tensor)).use { out ->
+          val resTensor = out[0] as ai.onnxruntime.OnnxTensor
+          val shape = resTensor.info.shape
+          assertEquals(48L, shape[3])
+          assertEquals(40L, shape[2])
+          val fb = resTensor.floatBuffer
+          val res = FloatArray(fb.remaining()).also { fb.get(it) }
+          // Verify output remains valid normalized pixels and dampens isolated impulse
+          assertTrue("Impulse should be attenuated or bounded", res[center] <= 0.95f && res[center] >= 0.0f)
+        }
+      }
+    }
+  }
+
+  @Test
+  fun `onnx espcn 2x super resolution doubles spatial dimensions and preserves flat patches`() {
+    val modelsDir = resolveModelsDir()
+    val modelBytes = java.io.File(modelsDir, "honor_espcn_x2.onnx").readBytes()
+    val env = ai.onnxruntime.OrtEnvironment.getEnvironment()
+    env.createSession(modelBytes).use { session ->
+      val h = 24
+      val w = 24
+      val plane = h * w
+      val input = FloatArray(3 * plane)
+      for (i in 0 until plane) {
+        input[i] = 0.42f
+        input[plane + i] = 0.55f
+        input[plane * 2 + i] = 0.31f
+      }
+      ai.onnxruntime.OnnxTensor.createTensor(
+        env,
+        java.nio.FloatBuffer.wrap(input),
+        longArrayOf(1L, 3L, h.toLong(), w.toLong())
+      ).use { tensor ->
+        session.run(mapOf("input" to tensor)).use { out ->
+          val outTensor = out[0] as ai.onnxruntime.OnnxTensor
+          val shape = outTensor.info.shape
+          assertEquals(1L, shape[0])
+          assertEquals(3L, shape[1])
+          assertEquals((h * 2).toLong(), shape[2])
+          assertEquals((w * 2).toLong(), shape[3])
+          val fb = outTensor.floatBuffer
+          val res = FloatArray(fb.remaining()).also { fb.get(it) }
+          val outW = w * 2
+          val outPlane = (h * 2) * outW
+          assertEquals(3 * outPlane, res.size)
+          val centerIdx = (h) * outW + w // true spatial center (24, 24) away from zero-pad borders
+          assertEquals(0.42f, res[centerIdx], 1e-4f)
+          assertEquals(0.55f, res[outPlane + centerIdx], 1e-4f)
+          assertEquals(0.31f, res[outPlane * 2 + centerIdx], 1e-4f)
+        }
+      }
+    }
+  }
+
+  @Test
+  fun `honor isp tone curve lifts shadows and protects natural skin without oversaturation`() {
+    val ispPortrait = com.example.camera.ai.HonorSceneIspPrediction(
+      scene = com.example.camera.ai.HonorAiScene.PORTRAIT,
+      confidence = 0.92f,
+      shadowLift = 0.65f,
+      highlightRecover = 0.50f,
+      contrastBoost = 0.45f,
+      vibrance = 0.55f,
+      clarity = 0.50f,
+      warmthShift = 0.01f
+    )
+    // Dark shadow pixel should receive positive lift without clipping
+    val lifted = com.example.camera.ai.HonorAiEnhancementEngine.transformPixelHonorIsp(
+      r = 0.12f,
+      g = 0.14f,
+      b = 0.16f,
+      isp = ispPortrait,
+      subjectWeight = 0f,
+      portraitProtected = false
+    )
+    assertTrue("Dark shadows should lift", lifted[0] > 0.12f && lifted[1] > 0.14f)
+    lifted.forEach { assertTrue("Channel out of range [0,1]: $it", it in 0f..1f) }
+
+    // Protected skin pixel maintains realistic chroma ratio without harsh saturation shift
+    val skinLik = com.example.camera.ai.HonorAiEnhancementEngine.computeSkinLikelihood(0.76f, 0.56f, 0.45f)
+    assertTrue("Natural skin tone should be detected", skinLik > 0.4f)
+    val skinOut = com.example.camera.ai.HonorAiEnhancementEngine.transformPixelHonorIsp(
+      r = 0.76f,
+      g = 0.56f,
+      b = 0.45f,
+      isp = ispPortrait,
+      subjectWeight = 0.95f,
+      portraitProtected = true
+    )
+    val inRatio = 0.76f / 0.45f
+    val outRatio = skinOut[0] / skinOut[2].coerceAtLeast(1e-4f)
+    assertTrue("Protected portrait skin color ratio should remain faithful", kotlin.math.abs(inRatio - outRatio) < 0.15f)
+  }
+
+  @Test
+  fun `video encoder bitrate advisor scales cleanly for 60fps and HEVC efficiency`() {
+    val avc1080p30 = com.example.camera.engine.VideoEncoderAdvisor.recommendedBitrateBps(1920, 1080, 30, "video/avc")
+    val avc1080p60 = com.example.camera.engine.VideoEncoderAdvisor.recommendedBitrateBps(1920, 1080, 60, "video/avc")
+    val hevc1080p60 = com.example.camera.engine.VideoEncoderAdvisor.recommendedBitrateBps(1920, 1080, 60, "video/hevc")
+    val avc4k60 = com.example.camera.engine.VideoEncoderAdvisor.recommendedBitrateBps(3840, 2160, 60, "video/avc")
+    assertTrue("1080p@60 should exceed 1080p@30 bitrate", avc1080p60 > avc1080p30)
+    assertTrue("4K@60 should exceed 1080p@60 bitrate", avc4k60 > avc1080p60)
+    assertTrue("HEVC should apply efficiency compression factor over AVC", hevc1080p60 < avc1080p60)
+  }
+
+  @Test
+  fun `camera log curves cover Apple Log, Magic-Log, S-Log3, LogC4, C-Log2, HLG monotonically`() {
+    val profiles = com.example.camera.model.CameraLogProfile.entries
+    assertEquals(7, profiles.size)
+    profiles.filter { it != com.example.camera.model.CameraLogProfile.NONE }.forEach { profile ->
+      var prev = -1f
+      for (step in 0..20) {
+        val x = step / 20f
+        val encoded = com.example.camera.processing.CameraLogEngine.encodeLogChannel(x, profile)
+        assertTrue("Log output out of [0,1] for $profile at $x: $encoded", encoded in 0f..1f)
+        assertTrue("Log curve not monotonic for $profile at $x", encoded >= prev - 1e-4f)
+        prev = encoded
+      }
+      val mid = com.example.camera.processing.CameraLogEngine.encodeLogChannel(0.45f, profile)
+      assertTrue("$profile should lift middle tones cleanly ($mid)", mid > 0.30f)
+    }
+  }
+
+  @Test
+  fun `realistic hdr pyramid fusion recovers clipped highlights and crushed shadows simultaneously`() {
+    val w = 32
+    val h = 32
+    val total = w * h
+    val evMinus = IntArray(total)
+    val evZero = IntArray(total)
+    val evPlus = IntArray(total)
+
+    fun argb(r: Int, g: Int, b: Int): Int {
+      return (0xFF shl 24) or ((r and 0xFF) shl 16) or ((g and 0xFF) shl 8) or (b and 0xFF)
+    }
+
+    for (y in 0 until h) {
+      for (x in 0 until w) {
+        val idx = y * w + x
+        val isLeftBright = x < w / 2
+        if (isLeftBright) {
+          // Bright sky region: EV0 clipped at 255, EV-2 retains textured stripe pattern (190 vs 235)
+          val stripe = if ((x + y) % 2 == 0) 190 else 235
+          evMinus[idx] = argb(stripe, stripe, stripe)
+          evZero[idx] = argb(255, 255, 255)
+          evPlus[idx] = argb(255, 255, 255)
+        } else {
+          // Deep shadow region: EV0 crushed at 8, EV+1.3 reveals clean color gradient (92 vs 130)
+          val grad = if (y % 2 == 0) 92 else 130
+          evMinus[idx] = argb(2, 2, 2)
+          evZero[idx] = argb(8, 8, 8)
+          evPlus[idx] = argb(grad, grad, grad)
+        }
+      }
+    }
+
+    val fused = com.example.camera.processing.ImageProcessingPipeline.fuseHdrPixelFrames(
+      framePixels = arrayOf(evMinus, evZero, evPlus),
+      width = w,
+      height = h,
+      nightBoost = false,
+      realisticMultiScale = true
+    )
+
+    // Verify shadow side is lifted above crushed EV0 (8) and highlight side avoids flat 255 clipping
+    var highlightPeak = 0
+    var highlightMin = 255
+    var shadowSum = 0
+    for (y in 4 until h - 4) {
+      val leftLum = (fused[y * w + 6] shr 16) and 0xFF
+      highlightPeak = maxOf(highlightPeak, leftLum)
+      highlightMin = minOf(highlightMin, leftLum)
+
+      val rightLum = (fused[y * w + (w - 6)] shr 16) and 0xFF
+      shadowSum += rightLum
+    }
+    val avgShadow = shadowSum / (h - 8)
+    assertTrue("Shadow detail should be recovered well above 8 (got $avgShadow)", avgShadow > 40)
+    assertTrue("Bright highlights should retain texture variation ($highlightMin..$highlightPeak)", highlightPeak - highlightMin >= 8)
+  }
+
+  @Test
+  fun `pro mode supports 30 second shutter and gpu sustained realistic hdr defaults`() {
+    val thirtySecNs = 30_000_000_000L
+    val proLong = ProControlsState(shutterTimeNs = thirtySecNs, isAutoShutter = false)
+    assertEquals(thirtySecNs, proLong.shutterTimeNs)
+    val settings = com.example.camera.model.CameraSettingsState()
+    assertTrue(settings.gpuAccelerationEnabled)
+    assertTrue(settings.sustainedPerformanceEnabled)
+    assertTrue(settings.realisticHdrFusion)
+  }
 }

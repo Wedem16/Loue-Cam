@@ -69,6 +69,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.camera.model.AspectRatioOption
 import com.example.camera.model.CameraFilter
+import com.example.camera.model.CameraLogProfile
 import com.example.camera.model.CameraMode
 import com.example.camera.model.CameraUiState
 import com.example.camera.model.FlashMode
@@ -203,7 +204,7 @@ fun HonorTopBar(
                         }
                     }
 
-                    // e.g. "4K · 30" or "4K · 60" + Dolby HDR badge
+                    // e.g. "4K · 30" or "4K · 60" + Dolby HDR / LOG badge
                     Row(
                         modifier = Modifier
                             .defaultMinSize(minHeight = 48.dp)
@@ -214,6 +215,15 @@ fun HonorTopBar(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
+                        if (uiState.activeLogProfile != CameraLogProfile.NONE) {
+                            Text(
+                                text = uiState.activeLogProfile.shortLabel.uppercase(),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = TelemetryEmerald,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.testTag("top_log_badge")
+                            )
+                        }
                         if (uiState.settings.videoFormat.isHdr10Bit) {
                             Text(
                                 text = uiState.settings.videoFormat.shortLabel.uppercase(),
@@ -684,6 +694,7 @@ fun VideoSpecificationsSheet(
     onSelectResFps: (VideoResolutionOption, VideoFpsOption) -> Unit,
     onSelectFormat: (VideoFormatOption) -> Unit,
     onSelectBitrate: (VideoBitrateOption) -> Unit,
+    onSelectLogProfile: (CameraLogProfile) -> Unit,
     onToggleOis: () -> Unit,
     onToggleEis: () -> Unit,
     onToggleHorizonLock: () -> Unit,
@@ -785,6 +796,26 @@ fun VideoSpecificationsSheet(
                         selected = selected,
                         testTag = "spec_fmt_${fmt.name}",
                         onClick = { onSelectFormat(fmt) }
+                    )
+                }
+            }
+
+            // Log Color Profile (iPhone Apple Log, HONOR Magic-Log, Sony S-Log3, ARRI LogC4, Canon C-Log2, HLG)
+            Text("Log Color Profile (Wide Dynamic Latitude)", style = MaterialTheme.typography.labelMedium, color = MutedSlate)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                CameraLogProfile.entries.forEach { profile ->
+                    val selected = s.logProfile == profile
+                    SpecChip(
+                        title = profile.shortLabel,
+                        subtitle = if (profile == CameraLogProfile.NONE) "Rec.709" else "14-stop Log",
+                        selected = selected,
+                        testTag = "spec_log_${profile.name}",
+                        onClick = { onSelectLogProfile(profile) }
                     )
                 }
             }

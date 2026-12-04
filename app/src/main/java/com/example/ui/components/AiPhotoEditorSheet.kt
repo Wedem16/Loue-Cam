@@ -589,37 +589,59 @@ fun AiPhotoEditorSheet(
                 }
             }
 
-            // Primary Apply Edit CTA
-            Button(
-                enabled = state.sourceBitmap != null &&
-                    state.promptText.isNotBlank() &&
-                    state.status !is AiEditStatus.Loading,
-                onClick = { editorViewModel.applyEdit() },
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = StudioAmber,
-                    contentColor = ObsidianCanvas,
-                    disabledContainerColor = GraphiteSurface,
-                    disabledContentColor = MutedSlate
-                ),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .defaultMinSize(minHeight = 52.dp)
-                    .testTag("ai_editor_apply_button")
+            // Primary CTAs: Offline HONOR AI Enhance + Gemini Prompt Edit
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                Icon(
-                    imageVector = Icons.Outlined.AutoAwesome,
-                    contentDescription = null,
-                    modifier = Modifier.size(18.dp)
-                )
-                Spacer(modifier = Modifier.width(8.dp))
-                Text(
-                    text = if (state.status is AiEditStatus.Loading) {
-                        "Generating Edit..."
-                    } else {
-                        "Apply Gemini Edit"
-                    },
-                    style = MaterialTheme.typography.labelLarge
-                )
+                OutlinedButton(
+                    enabled = state.sourceBitmap != null && state.status !is AiEditStatus.Loading,
+                    onClick = { editorViewModel.applyHonorOfflineEnhancement() },
+                    modifier = Modifier
+                        .weight(1f)
+                        .defaultMinSize(minHeight = 52.dp)
+                        .testTag("ai_editor_honor_offline_button")
+                ) {
+                    Text(
+                        text = "HONOR AI (Offline)",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = StudioAmber,
+                        maxLines = 1
+                    )
+                }
+
+                Button(
+                    enabled = state.sourceBitmap != null &&
+                        state.promptText.isNotBlank() &&
+                        state.status !is AiEditStatus.Loading,
+                    onClick = { editorViewModel.applyEdit() },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = StudioAmber,
+                        contentColor = ObsidianCanvas,
+                        disabledContainerColor = GraphiteSurface,
+                        disabledContentColor = MutedSlate
+                    ),
+                    modifier = Modifier
+                        .weight(1f)
+                        .defaultMinSize(minHeight = 52.dp)
+                        .testTag("ai_editor_apply_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.AutoAwesome,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = if (state.status is AiEditStatus.Loading) {
+                            "Working..."
+                        } else {
+                            "Gemini Edit"
+                        },
+                        style = MaterialTheme.typography.labelLarge,
+                        maxLines = 1
+                    )
+                }
             }
         }
     }

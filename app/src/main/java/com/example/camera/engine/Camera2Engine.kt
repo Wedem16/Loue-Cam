@@ -1,7 +1,9 @@
 package com.example.camera.engine
 
+import android.Manifest
 import android.annotation.SuppressLint
 import android.content.Context
+import android.content.pm.PackageManager
 import android.graphics.ImageFormat
 import android.graphics.Rect
 import android.graphics.SurfaceTexture
@@ -11,6 +13,7 @@ import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraConstrainedHighSpeedCaptureSession
 import android.hardware.camera2.CameraDevice
 import android.hardware.camera2.CameraManager
+import android.hardware.camera2.CameraMetadata
 import android.hardware.camera2.CaptureFailure
 import android.hardware.camera2.CaptureRequest
 import android.hardware.camera2.TotalCaptureResult
@@ -28,12 +31,16 @@ import android.media.MediaRecorder
 import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
+import android.os.Process
+import android.os.SystemClock
 import android.util.Range
 import android.util.Size
 import android.view.Surface
+import androidx.core.content.ContextCompat
 import com.example.camera.model.AspectRatioOption
 import com.example.camera.model.CameraDeviceInfo
 import com.example.camera.model.CameraFilter
+import com.example.camera.model.CameraLogProfile
 import com.example.camera.model.CameraMode
 import com.example.camera.model.CameraSettingsState
 import com.example.camera.model.CapturedMediaItem
@@ -46,19 +53,27 @@ import com.example.camera.model.MoreSubMode
 import com.example.camera.model.PhotoFormatOption
 import com.example.camera.model.ProControlsState
 import com.example.camera.model.ProFormatOption
+import com.example.camera.model.VideoCaptureTelemetry
 import com.example.camera.model.VideoFormatOption
+import com.example.camera.processing.CameraLogEngine
 import com.example.camera.processing.ImageProcessingPipeline
 import com.example.camera.storage.MediaStoreRepository
 import com.example.camera.storage.VideoOutputTarget
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
+import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executor
 import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.abs
 
 interface CameraEngineCallbacks {
@@ -68,8 +83,10 @@ interface CameraEngineCallbacks {
     fun onMediaSaved(item: CapturedMediaItem)
     fun onBurstProgress(count: Int)
     fun onPanoramaProgress(count: Int)
+    fun onLongExposureProgress(remainingSec: Int, totalSec: Int) = Unit
     fun onProcessingBanner(message: String?)
     fun onRecordingStateChanged(recording: Boolean)
+    fun onVideoTelemetryUpdated(telemetry: VideoCaptureTelemetry) = Unit
     fun onError(message: String)
 }
 
@@ -82,6 +99,7 @@ class Camera2Engine(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val openCloseLock = Semaphore(1)
     private val actionSound = MediaActionSound()
+    private val hwVideoRecorder = HardwareVideoRecorder()
 
     @Volatile private var cameraGeneration: Long = 0L
     @Volatile private var isOpeningCamera: Boolean = false
@@ -96,6 +114,19 @@ class Camera2Engine(
 
     private var surfaceTexture: SurfaceTexture? = null
     private var previewSurface: Surface? = null
+    private var activePersistentVideoSurface: Surface? = null
+    private var activeVideoEncoderConfig: ResolvedVideoEncoderConfig? = null
+    private var usingHardwareCodecRecorder = false
+    private var recordPressRealtimeMs = 0L
+    private var firstRecordedFrameSeen = false
+    private var startupLatencyMs = 0L
+    private val camFramesDuringRec = AtomicInteger(0)
+    private val camLostFramesDuringRec = AtomicInteger(0)
+    @Volatile private var lastSensorFrameNs = 0L
+    @Volatile private var rollingWindowStartNs = 0L
+    @Volatile private var rollingWindowFrames = 0
+    @Volatile private var lastTelemetryPushMs = 0L
+
     private var jpegReader: ImageReader? = null
     private var rawReader: ImageReader? = null
     private var lumaReader: ImageReader? = null
@@ -133,11 +164,19 @@ class Camera2Engine(
     private var isPanoramaRecording = false
     private val panoramaFrames = mutableListOf<ByteArray>()
 
+    @Volatile private var isLongExposureActive = false
+    @Volatile private var stopLongExposureEarlyRequested = false
+    @Volatile private var pendingLongExpDeferred: CompletableDeferred<ByteArray?>? = null
+    private var longExposureJob: Job? = null
+
     private var lastHistogramTimestampMs = 0L
 
     fun startBackgroundThread() {
         if (backgroundThread != null) return
-        backgroundThread = HandlerThread("Optic600CameraThread").also {
+        backgroundThread = HandlerThread(
+            "Optic600CameraThread",
+            Process.THREAD_PRIORITY_URGENT_DISPLAY
+        ).also {
             it.start()
             backgroundHandler = Handler(it.looper)
         }
@@ -207,8 +246,11 @@ class Camera2Engine(
             settingsState.videoResolution != settings.videoResolution ||
             settingsState.videoFps != settings.videoFps ||
             settingsState.videoFormat != settings.videoFormat ||
+            settingsState.videoBitrate != settings.videoBitrate ||
             settingsState.videoAspectRatio != settings.videoAspectRatio ||
             settingsState.photoAspectRatio != settings.photoAspectRatio ||
+            settingsState.muteAudioAndShutter != settings.muteAudioAndShutter ||
+            settingsState.audioNoiseReduction != settings.audioNoiseReduction ||
             activeHighSpeedProfile?.id != highSpeedProfile?.id
 
         currentCameraInfo = cameraInfo
@@ -383,10 +425,20 @@ class Camera2Engine(
         var acquired = false
         try {
             acquired = openCloseLock.tryAcquire(2500, TimeUnit.MILLISECONDS)
+            stopLongExposureEarlyRequested = true
+            isLongExposureActive = false
+            longExposureJob?.cancel()
+            longExposureJob = null
+            pendingLongExpDeferred?.complete(null)
+            pendingLongExpDeferred = null
+            callbacks.onLongExposureProgress(0, 0)
             if (isRecordingVideo) {
                 stopVideoRecordingInternal(discard = true)
             }
             closeSessionAndReaders()
+            hwVideoRecorder.releaseAll()
+            activePersistentVideoSurface = null
+            activeVideoEncoderConfig = null
             try {
                 cameraDevice?.close()
             } catch (_: Exception) {
@@ -413,6 +465,7 @@ class Camera2Engine(
         previewBuilder = null
         previewSurface?.release()
         previewSurface = null
+        activePersistentVideoSurface = null
         jpegReader?.close()
         jpegReader = null
         rawReader?.close()
@@ -454,6 +507,19 @@ class Camera2Engine(
             }
         }
         return settingsState.photoFormat
+    }
+
+    private fun effectiveLogProfile(): CameraLogProfile {
+        if (currentMode == CameraMode.PRO && proState.logProfile != CameraLogProfile.NONE) {
+            return proState.logProfile
+        }
+        if (settingsState.logProfile != CameraLogProfile.NONE) {
+            return settingsState.logProfile
+        }
+        if (isVideoCategory() && settingsState.videoFormat == VideoFormatOption.LOG_CINE_10BIT) {
+            return CameraLogProfile.HONOR_MAGIC_LOG
+        }
+        return CameraLogProfile.NONE
     }
 
     private fun createCaptureSession(expectedGeneration: Long = cameraGeneration) {
@@ -546,9 +612,55 @@ class Camera2Engine(
             outputs.add(yuvReader.surface)
         }
 
-        if (expectedGeneration != cameraGeneration || cameraDevice !== device) {
-            closeSessionAndReaders()
-            return
+        val dynamicProfile = resolveDynamicRangeProfile(info, isVideo)
+
+        if (isVideo) {
+            val isTimeLapse = currentMode == CameraMode.MORE && currentSubMode == MoreSubMode.TIME_LAPSE
+            val resolvedCfg = VideoEncoderAdvisor.resolveVideoConfig(
+                info = info,
+                desiredWidth = settingsState.videoResolution.width,
+                desiredHeight = settingsState.videoResolution.height,
+                desiredFps = if (currentMode == CameraMode.MORE && currentSubMode == MoreSubMode.SLOW_MO) 60 else settingsState.videoFps.fps,
+                desiredFormat = settingsState.videoFormat,
+                desiredBitrate = settingsState.videoBitrate,
+                autoFps = settingsState.autoFps,
+                hasActiveTenBitDynamicProfile = dynamicProfile != null,
+                isEfficientHevcToggle = settingsState.efficientVideoFormat
+            )
+            activeVideoEncoderConfig = resolvedCfg
+            val hasAudioPerm = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.RECORD_AUDIO
+            ) == PackageManager.PERMISSION_GRANTED
+            val prewarmRes = hwVideoRecorder.prewarmEncoder(
+                config = resolvedCfg,
+                enableAudio = !settingsState.muteAudioAndShutter && !isTimeLapse,
+                hasAudioPermission = hasAudioPerm,
+                noiseReductionAudio = settingsState.audioNoiseReduction,
+                isTimeLapseMode = isTimeLapse
+            )
+            val persistentSurface = prewarmRes.getOrNull()
+            if (persistentSurface != null && persistentSurface.isValid) {
+                activePersistentVideoSurface = persistentSurface
+                outputs.add(persistentSurface)
+            } else {
+                activePersistentVideoSurface = null
+            }
+            if (resolvedCfg.downgradeNote != null) {
+                callbacks.onError(resolvedCfg.downgradeNote)
+            }
+            callbacks.onVideoTelemetryUpdated(
+                VideoCaptureTelemetry(
+                    requestedFps = resolvedCfg.targetFps,
+                    measuredFps = 0f,
+                    encoderName = resolvedCfg.codecName ?: "HW MediaCodec",
+                    thermalStatusLabel = VideoEncoderAdvisor.currentThermalStatusLabel(context),
+                    isHardwareAccelerated = resolvedCfg.isHardwareAccelerated
+                )
+            )
+        } else {
+            activePersistentVideoSurface = null
+            activeVideoEncoderConfig = null
         }
 
         val sessionCallback = object : CameraCaptureSession.StateCallback() {
@@ -573,13 +685,18 @@ class Camera2Engine(
             }
 
             override fun onConfigureFailed(session: CameraCaptureSession) {
+                // Retry once without persistent surface if HAL rejects 3-stream / persistent surface config
+                if (isVideo && activePersistentVideoSurface != null) {
+                    activePersistentVideoSurface = null
+                    closeSessionAndReaders()
+                    createCaptureSessionWithoutPersistentSurface(expectedGeneration)
+                    return
+                }
                 if (expectedGeneration == cameraGeneration) {
                     callbacks.onError("Camera2 session configuration failed")
                 }
             }
         }
-
-        val dynamicProfile = resolveDynamicRangeProfile(info, isVideo)
 
         try {
             val template = if (isVideo) CameraDevice.TEMPLATE_RECORD else CameraDevice.TEMPLATE_PREVIEW
@@ -618,6 +735,49 @@ class Camera2Engine(
             if (expectedGeneration == cameraGeneration) {
                 callbacks.onError("Session error: ${e.message}")
             }
+        }
+    }
+
+    private fun createCaptureSessionWithoutPersistentSurface(expectedGeneration: Long) {
+        if (expectedGeneration != cameraGeneration) return
+        val device = cameraDevice ?: return
+        val info = currentCameraInfo ?: return
+        val texture = surfaceTexture ?: return
+        val handler = backgroundHandler ?: return
+        val previewSize = chooseOptimalPreviewSize(info, true)
+        texture.setDefaultBufferSize(previewSize.width, previewSize.height)
+        val pSurface = Surface(texture)
+        previewSurface = pSurface
+        val dynamicProfile = resolveDynamicRangeProfile(info, true)
+        try {
+            val builder = device.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
+                addTarget(pSurface)
+            }
+            previewBuilder = builder
+            applyCommonRequestSettings(builder, info, true)
+            val cb = object : CameraCaptureSession.StateCallback() {
+                override fun onConfigured(session: CameraCaptureSession) {
+                    captureSession = session
+                    runCatching { session.setRepeatingRequest(builder.build(), null, handler) }
+                }
+                override fun onConfigureFailed(session: CameraCaptureSession) {
+                    callbacks.onError("Camera2 video session configuration failed")
+                }
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                val cfg = OutputConfiguration(pSurface).apply {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && dynamicProfile != null) {
+                        setDynamicRangeProfile(dynamicProfile)
+                    }
+                }
+                device.createCaptureSession(
+                    SessionConfiguration(SessionConfiguration.SESSION_REGULAR, listOf(cfg), { it.run() }, cb)
+                )
+            } else {
+                @Suppress("DEPRECATION")
+                device.createCaptureSession(listOf(pSurface), cb, handler)
+            }
+        } catch (_: Exception) {
         }
     }
 
@@ -755,20 +915,14 @@ class Camera2Engine(
     }
 
     private fun resolveTargetVideoFpsRange(info: CameraDeviceInfo): Range<Int> {
+        activeVideoEncoderConfig?.let { return it.fpsRange }
         val isSlowMoFallback = currentMode == CameraMode.MORE && currentSubMode == MoreSubMode.SLOW_MO
         val desiredFps = if (isSlowMoFallback) 60 else settingsState.videoFps.fps
-        val ranges = info.supportedAeFpsRanges
-        if (ranges.isEmpty()) return Range(30, 30)
-        return if (settingsState.autoFps && !isSlowMoFallback) {
-            ranges.firstOrNull { it.lower < it.upper && it.upper == desiredFps }
-                ?: ranges.firstOrNull { it.upper <= desiredFps }
-                ?: ranges.first()
-        } else {
-            ranges.firstOrNull { it.lower == desiredFps && it.upper == desiredFps }
-                ?: ranges.firstOrNull { it.upper == desiredFps }
-                ?: ranges.firstOrNull { it.upper <= desiredFps }
-                ?: ranges.last()
-        }
+        return VideoEncoderAdvisor.selectAeTargetFpsRange(
+            supportedRanges = info.supportedAeFpsRanges,
+            desiredFps = desiredFps,
+            autoFps = settingsState.autoFps && !isSlowMoFallback
+        )
     }
 
     private fun applyCommonRequestSettings(
@@ -776,7 +930,7 @@ class Camera2Engine(
         info: CameraDeviceInfo,
         isVideo: Boolean
     ) {
-        // Optical Image Stabilization (real hardware OIS when supported & enabled) + EIS
+        // Optical Image Stabilization (real hardware OIS when supported & enabled)
         val canUseOis = settingsState.oisEnabled && info.hasOisHardwareReported
         builder.set(
             CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
@@ -786,14 +940,29 @@ class Camera2Engine(
                 CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_OFF
             }
         )
-        builder.set(
-            CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
-            if (isVideo && settingsState.eisEnabled) {
-                CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON
+
+        // HAL CONTROL_VIDEO_STABILIZATION_MODE_ON frequently caps sensors at 30fps.
+        // At 60fps: use API 33+ PREVIEW_STABILIZATION if reported, otherwise keep zero-latency Gyro EIS so 60fps never throttles!
+        val effectiveTargetFps = activeVideoEncoderConfig?.targetFps ?: settingsState.videoFps.fps
+        val stabMode = if (isVideo && settingsState.eisEnabled) {
+            val previewStabMode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_PREVIEW_STABILIZATION
             } else {
-                CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF
+                -1
             }
-        )
+            when {
+                previewStabMode != -1 && info.availableVideoStabilizationModes.contains(previewStabMode) ->
+                    previewStabMode
+                effectiveTargetFps < 60 &&
+                    info.availableVideoStabilizationModes.contains(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON) ->
+                    CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON
+                else -> CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF
+            }
+        } else {
+            CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF
+        }
+        builder.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, stabMode)
+
         builder.set(
             CaptureRequest.EDGE_MODE,
             if (!isVideo && settingsState.smartCapture) {
@@ -811,26 +980,30 @@ class Camera2Engine(
             }
         )
 
+        val activeLog = effectiveLogProfile()
+        if (activeLog != CameraLogProfile.NONE) {
+            val modes = currentCharacteristics?.get(CameraCharacteristics.TONEMAP_AVAILABLE_TONE_MAP_MODES)
+            if (modes?.contains(CaptureRequest.TONEMAP_MODE_CONTRAST_CURVE) == true) {
+                builder.set(CaptureRequest.TONEMAP_MODE, CaptureRequest.TONEMAP_MODE_CONTRAST_CURVE)
+                builder.set(
+                    CaptureRequest.TONEMAP_CURVE,
+                    CameraLogEngine.buildCamera2TonemapCurve(activeLog)
+                )
+            }
+        } else {
+            val modes = currentCharacteristics?.get(CameraCharacteristics.TONEMAP_AVAILABLE_TONE_MAP_MODES)
+            if (modes?.contains(CaptureRequest.TONEMAP_MODE_FAST) == true) {
+                builder.set(CaptureRequest.TONEMAP_MODE, CaptureRequest.TONEMAP_MODE_FAST)
+            }
+        }
+
         if (isVideo && !isSlowMoSession) {
+            builder.set(
+                CaptureRequest.CONTROL_CAPTURE_INTENT,
+                CaptureRequest.CONTROL_CAPTURE_INTENT_VIDEO_RECORD
+            )
             builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, resolveTargetVideoFpsRange(info))
             builder.set(CaptureRequest.CONTROL_AWB_LOCK, settingsState.lockWhiteBalance)
-            if (settingsState.videoFormat == VideoFormatOption.LOG_CINE_10BIT) {
-                val modes = currentCharacteristics?.get(CameraCharacteristics.TONEMAP_AVAILABLE_TONE_MAP_MODES)
-                if (modes?.contains(CaptureRequest.TONEMAP_MODE_CONTRAST_CURVE) == true) {
-                    val flatLogCurve = floatArrayOf(
-                        0.0f, 0.04f,
-                        0.25f, 0.36f,
-                        0.50f, 0.56f,
-                        0.75f, 0.78f,
-                        1.0f, 0.96f
-                    )
-                    builder.set(CaptureRequest.TONEMAP_MODE, CaptureRequest.TONEMAP_MODE_CONTRAST_CURVE)
-                    builder.set(
-                        CaptureRequest.TONEMAP_CURVE,
-                        TonemapCurve(flatLogCurve, flatLogCurve, flatLogCurve)
-                    )
-                }
-            }
         } else {
             builder.set(CaptureRequest.CONTROL_AWB_LOCK, false)
         }
@@ -1014,14 +1187,160 @@ class Camera2Engine(
             toggleVideoRecording()
             return
         }
+        if (isLongExposureActive) {
+            stopLongExposureEarlyRequested = true
+            return
+        }
+        val manualLongShutter = currentMode == CameraMode.PRO &&
+            !proState.isAutoShutter &&
+            proState.shutterTimeNs >= 800_000_000L
         when {
+            manualLongShutter -> startLongExposureCapture(proState.shutterTimeNs)
             currentMode == CameraMode.NIGHT -> captureMultiFrameMerge(MediaKind.NIGHT, "Merging Night frames...")
             currentMode == CameraMode.PHOTO && isPhotoHdrEnabled ->
-                captureMultiFrameMerge(MediaKind.HDR, "Merging HDR frames...")
+                captureMultiFrameMerge(MediaKind.HDR, "Merging Smart HDR...")
             currentMode == CameraMode.MORE && currentSubMode == MoreSubMode.PANORAMA -> {
                 capturePanoramaStepOrFinish()
             }
             else -> captureSinglePhoto()
+        }
+    }
+
+    private fun startLongExposureCapture(requestedDurationNs: Long) {
+        val device = cameraDevice ?: return
+        val session = captureSession ?: return
+        val info = currentCameraInfo ?: return
+        val jReader = jpegReader ?: return
+        val handler = backgroundHandler ?: return
+
+        val clampedNs = requestedDurationNs.coerceIn(800_000_000L, 30_000_000_000L)
+        val totalSec = ((clampedNs / 1_000_000_000.0).toInt()).coerceIn(1, 30)
+        val halMaxNs = info.exposureTimeRangeNs?.upper ?: 0L
+        val supportsSingleHardwareLongShutter = info.supportsManualSensor && halMaxNs >= clampedNs
+
+        isLongExposureActive = true
+        stopLongExposureEarlyRequested = false
+        playShutterSoundIfAllowed()
+        callbacks.onCaptureStarted()
+        callbacks.onLongExposureProgress(totalSec, totalSec)
+
+        longExposureJob?.cancel()
+        longExposureJob = scope.launch {
+            try {
+                if (supportsSingleHardwareLongShutter) {
+                    val frameFuture = CompletableDeferred<ByteArray?>()
+                    pendingLongExpDeferred = frameFuture
+                    callbacks.onProcessingBanner("Long Shutter ${totalSec}s (Hardware Sensor)...")
+                    val singleReq = device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
+                        addTarget(jReader.surface)
+                        applyCommonRequestSettings(this, info, isVideo = false)
+                        set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
+                        val iso = info.isoRange?.let { proState.iso.coerceIn(it.lower, it.upper) } ?: proState.iso
+                        set(CaptureRequest.SENSOR_SENSITIVITY, iso)
+                        set(CaptureRequest.SENSOR_EXPOSURE_TIME, clampedNs)
+                        set(CaptureRequest.SENSOR_FRAME_DURATION, clampedNs + 33_000_000L)
+                        set(CaptureRequest.JPEG_ORIENTATION, computeJpegOrientation(info))
+                        set(CaptureRequest.JPEG_QUALITY, 98.toByte())
+                    }.build()
+                    session.capture(singleReq, null, handler)
+
+                    val startMs = SystemClock.elapsedRealtime()
+                    val totalMs = clampedNs / 1_000_000L
+                    while (!frameFuture.isCompleted && !stopLongExposureEarlyRequested) {
+                        val elapsedMs = SystemClock.elapsedRealtime() - startMs
+                        val remSec = (((totalMs - elapsedMs).coerceAtLeast(0L) + 900L) / 1000L).toInt().coerceIn(0, totalSec)
+                        callbacks.onLongExposureProgress(remSec, totalSec)
+                        if (elapsedMs > totalMs + 6000L) break
+                        delay(250L)
+                    }
+                    val capturedBytes = withTimeoutOrNull(3500L) { frameFuture.await() }
+                    pendingLongExpDeferred = null
+                    callbacks.onLongExposureProgress(0, 0)
+                    callbacks.onProcessingBanner(null)
+                    if (capturedBytes != null) {
+                        saveProcessedPhoto(capturedBytes, MediaKind.JPEG)
+                    } else {
+                        callbacks.onError("Long shutter timed out waiting for sensor")
+                    }
+                } else {
+                    // Computational multi-frame long exposure across full 1s..30s duration
+                    val subFrames = mutableListOf<ByteArray>()
+                    val subExpNs = if (halMaxNs > 0L) {
+                        halMaxNs.coerceIn(120_000_000L, 1_000_000_000L)
+                    } else {
+                        350_000_000L
+                    }
+                    val totalMs = clampedNs / 1_000_000L
+                    val startMs = SystemClock.elapsedRealtime()
+
+                    while (!stopLongExposureEarlyRequested &&
+                        cameraDevice === device &&
+                        captureSession === session
+                    ) {
+                        val elapsedMs = SystemClock.elapsedRealtime() - startMs
+                        if (elapsedMs >= totalMs && subFrames.isNotEmpty()) break
+
+                        val remSec = (((totalMs - elapsedMs).coerceAtLeast(0L) + 900L) / 1000L).toInt().coerceIn(1, totalSec)
+                        callbacks.onLongExposureProgress(remSec, totalSec)
+                        callbacks.onProcessingBanner("Exposing ${totalSec}s · ${remSec}s left (${subFrames.size} frames)")
+
+                        val frameFuture = CompletableDeferred<ByteArray?>()
+                        pendingLongExpDeferred = frameFuture
+                        val subReq = device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
+                            addTarget(jReader.surface)
+                            applyCommonRequestSettings(this, info, isVideo = false)
+                            if (info.supportsManualSensor && info.exposureTimeRangeNs != null) {
+                                set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
+                                val iso = info.isoRange?.let { proState.iso.coerceIn(it.lower, it.upper) } ?: proState.iso
+                                set(CaptureRequest.SENSOR_SENSITIVITY, iso)
+                                set(CaptureRequest.SENSOR_EXPOSURE_TIME, subExpNs.coerceIn(info.exposureTimeRangeNs.lower, info.exposureTimeRangeNs.upper))
+                            }
+                            set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_FAST)
+                            set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_FAST)
+                            set(CaptureRequest.JPEG_ORIENTATION, computeJpegOrientation(info))
+                            set(CaptureRequest.JPEG_QUALITY, 94.toByte())
+                        }.build()
+                        session.capture(subReq, null, handler)
+
+                        val frame = withTimeoutOrNull(3500L) { frameFuture.await() }
+                        pendingLongExpDeferred = null
+                        if (frame != null) {
+                            subFrames.add(frame)
+                        } else {
+                            delay(120L)
+                        }
+                        if (subFrames.size >= 48) {
+                            // Wait out remaining countdown without blowing RAM, capturing periodic samples every ~650ms
+                            val remainWait = totalMs - (SystemClock.elapsedRealtime() - startMs)
+                            if (remainWait > 0L && !stopLongExposureEarlyRequested) {
+                                delay(minOf(remainWait, 650L))
+                            }
+                        }
+                    }
+
+                    callbacks.onLongExposureProgress(0, 0)
+                    if (subFrames.isNotEmpty()) {
+                        callbacks.onProcessingBanner("Integrating ${subFrames.size} Long-Exposure Frames...")
+                        val merged = ImageProcessingPipeline.mergeLongExposureFrames(subFrames)
+                        callbacks.onProcessingBanner(null)
+                        if (merged != null) {
+                            saveProcessedPhoto(merged, MediaKind.NIGHT)
+                        }
+                    } else {
+                        callbacks.onProcessingBanner(null)
+                        callbacks.onError("Long exposure captured no frames")
+                    }
+                }
+            } catch (e: Exception) {
+                callbacks.onLongExposureProgress(0, 0)
+                callbacks.onProcessingBanner(null)
+                callbacks.onError("Long exposure error: ${e.message}")
+            } finally {
+                pendingLongExpDeferred = null
+                isLongExposureActive = false
+                stopLongExposureEarlyRequested = false
+                callbacks.onLongExposureProgress(0, 0)
+            }
         }
     }
 
@@ -1148,9 +1467,16 @@ class Camera2Engine(
         val handler = backgroundHandler ?: return
 
         val evRange = info.exposureCompRange
-        val lowEv = (evRange.lower / 2).coerceAtLeast(evRange.lower)
-        val highEv = (evRange.upper / 2).coerceAtMost(evRange.upper)
-        val brackets = if (kind == MediaKind.NIGHT) listOf(0, highEv, highEv) else listOf(lowEv, 0, highEv)
+        val stepSize = info.exposureCompStep.coerceAtLeast(0.1f)
+        val hdrUnderEv = ((-2.0f / stepSize).toInt()).coerceIn(evRange.lower, -1)
+        val hdrOverEv = ((1.3f / stepSize).toInt()).coerceIn(1, evRange.upper)
+        val nightMidEv = ((1.0f / stepSize).toInt()).coerceIn(1, evRange.upper)
+        val nightBrightEv = ((2.0f / stepSize).toInt()).coerceIn(nightMidEv, evRange.upper)
+        val brackets = if (kind == MediaKind.NIGHT) {
+            listOf(0, nightMidEv, nightBrightEv)
+        } else {
+            listOf(hdrUnderEv, 0, hdrOverEv)
+        }
 
         synchronized(multiFrameLock) {
             collectedMergeFrames.clear()
@@ -1167,10 +1493,13 @@ class Camera2Engine(
                 device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
                     addTarget(jReader.surface)
                     applyCommonRequestSettings(this, info, isVideo = false)
+                    // Fast ISP in burst avoids shutter lag & inter-frame handheld ghosting
+                    set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_FAST)
+                    set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_FAST)
                     set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
                     set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, ev)
                     set(CaptureRequest.JPEG_ORIENTATION, computeJpegOrientation(info))
-                    set(CaptureRequest.JPEG_QUALITY, 92.toByte())
+                    set(CaptureRequest.JPEG_QUALITY, 94.toByte())
                 }.build()
             }
             session.captureBurst(requests, null, handler)
@@ -1242,11 +1571,90 @@ class Camera2Engine(
         return exact ?: info.supportedVideoProfiles.firstOrNull()?.size ?: videoSizes.first()
     }
 
+    private val videoFrameTelemetryCallback = object : CameraCaptureSession.CaptureCallback() {
+        override fun onCaptureCompleted(
+            session: CameraCaptureSession,
+            request: CaptureRequest,
+            result: TotalCaptureResult
+        ) {
+            if (!isRecordingVideo) return
+            val frameCount = camFramesDuringRec.incrementAndGet()
+            if (!firstRecordedFrameSeen) {
+                firstRecordedFrameSeen = true
+                startupLatencyMs = (SystemClock.elapsedRealtime() - recordPressRealtimeMs).coerceAtLeast(1L)
+            }
+            val sensorTs = result.get(TotalCaptureResult.SENSOR_TIMESTAMP) ?: SystemClock.elapsedRealtimeNanos()
+            val targetFps = activeVideoEncoderConfig?.targetFps ?: settingsState.videoFps.fps
+            val prevTs = lastSensorFrameNs
+            if (prevTs > 0L) {
+                val deltaNs = sensorTs - prevTs
+                val expectedNs = 1_000_000_000L / targetFps.coerceAtLeast(1)
+                if (deltaNs > (expectedNs * 1.65).toLong()) {
+                    val missed = ((deltaNs / expectedNs) - 1L).toInt().coerceAtLeast(1)
+                    camLostFramesDuringRec.addAndGet(missed)
+                }
+            }
+            lastSensorFrameNs = sensorTs
+
+            if (rollingWindowStartNs == 0L) {
+                rollingWindowStartNs = sensorTs
+                rollingWindowFrames = 0
+            }
+            rollingWindowFrames++
+
+            val nowMs = SystemClock.elapsedRealtime()
+            val windowNs = sensorTs - rollingWindowStartNs
+            if (nowMs - lastTelemetryPushMs >= 500L && windowNs >= 350_000_000L) {
+                lastTelemetryPushMs = nowMs
+                val measuredFps = ((rollingWindowFrames * 1_000_000_000.0) / windowNs.toDouble()).toFloat()
+                rollingWindowStartNs = sensorTs
+                rollingWindowFrames = 0
+                val lost = camLostFramesDuringRec.get()
+                val total = frameCount + lost
+                val dropPct = if (total > 0) (lost * 100f / total).coerceIn(0f, 100f) else 0f
+                callbacks.onVideoTelemetryUpdated(
+                    VideoCaptureTelemetry(
+                        requestedFps = targetFps,
+                        measuredFps = measuredFps,
+                        droppedFrames = lost,
+                        totalFrames = total,
+                        droppedPercent = dropPct,
+                        startupLatencyMs = startupLatencyMs,
+                        encoderName = activeVideoEncoderConfig?.codecName ?: "HW MediaCodec",
+                        thermalStatusLabel = VideoEncoderAdvisor.currentThermalStatusLabel(context),
+                        isHardwareAccelerated = activeVideoEncoderConfig?.isHardwareAccelerated ?: true
+                    )
+                )
+            }
+        }
+
+        override fun onCaptureBufferLost(
+            session: CameraCaptureSession,
+            request: CaptureRequest,
+            target: Surface,
+            frameNumber: Long
+        ) {
+            if (isRecordingVideo && target === activePersistentVideoSurface) {
+                camLostFramesDuringRec.incrementAndGet()
+            }
+        }
+    }
+
     private fun startVideoRecordingInternal() {
         val device = cameraDevice ?: return
         val info = currentCameraInfo ?: return
         val pSurface = previewSurface ?: return
         val handler = backgroundHandler ?: return
+
+        recordPressRealtimeMs = SystemClock.elapsedRealtime()
+        firstRecordedFrameSeen = false
+        startupLatencyMs = 0L
+        camFramesDuringRec.set(0)
+        camLostFramesDuringRec.set(0)
+        lastSensorFrameNs = 0L
+        rollingWindowStartNs = 0L
+        rollingWindowFrames = 0
+        lastTelemetryPushMs = 0L
 
         if (isSlowMoSession) {
             try {
@@ -1262,10 +1670,6 @@ class Camera2Engine(
         }
 
         val isTimeLapse = currentMode == CameraMode.MORE && currentSubMode == MoreSubMode.TIME_LAPSE
-        val targetSize = resolveVideoOutputSize(info)
-        val fpsRange = resolveTargetVideoFpsRange(info)
-        val targetFps = fpsRange.upper
-
         val isSlowMoFallback = currentMode == CameraMode.MORE && currentSubMode == MoreSubMode.SLOW_MO
         val isMultiVideo = currentMode == CameraMode.MORE && currentSubMode == MoreSubMode.MULTI_VIDEO
         val prefix = when {
@@ -1280,12 +1684,23 @@ class Camera2Engine(
             else -> "OPTIC600_VID"
         }
 
-        val useWebm = settingsState.videoFormat == VideoFormatOption.VP9_WEBM &&
-            hasVideoEncoder("video/x-vnd.on2.vp9")
+        val dynamicProfile = resolveDynamicRangeProfile(info, isVideo = true)
+        val cfg = activeVideoEncoderConfig ?: VideoEncoderAdvisor.resolveVideoConfig(
+            info = info,
+            desiredWidth = settingsState.videoResolution.width,
+            desiredHeight = settingsState.videoResolution.height,
+            desiredFps = if (isSlowMoFallback) 60 else settingsState.videoFps.fps,
+            desiredFormat = settingsState.videoFormat,
+            desiredBitrate = settingsState.videoBitrate,
+            autoFps = settingsState.autoFps && !isSlowMoFallback,
+            hasActiveTenBitDynamicProfile = dynamicProfile != null,
+            isEfficientHevcToggle = settingsState.efficientVideoFormat
+        ).also { activeVideoEncoderConfig = it }
+
         val target = storage.createVideoOutputTarget(
             prefix = prefix,
-            mimeType = if (useWebm) "video/webm" else "video/mp4",
-            extension = if (useWebm) "webm" else "mp4"
+            mimeType = if (cfg.isWebm) "video/webm" else "video/mp4",
+            extension = if (cfg.isWebm) "webm" else "mp4"
         )
         if (target == null) {
             callbacks.onError("Cannot create MediaStore video output")
@@ -1294,11 +1709,54 @@ class Camera2Engine(
         activeVideoTarget = target
 
         val includeAudio = !settingsState.muteAudioAndShutter && !isTimeLapse
+        val hasAudioPerm = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+
+        // Primary Fast Path: Zero-Lag PersistentInputSurface + Pre-warmed Hardware MediaCodec (no session tear-down!)
+        val persistentSurface = activePersistentVideoSurface
+        val existingSession = captureSession
+        val existingBuilder = previewBuilder
+        if (persistentSurface != null &&
+            persistentSurface.isValid &&
+            existingSession != null &&
+            existingBuilder != null
+        ) {
+            val started = hwVideoRecorder.startRecording(
+                outputPfd = target.fileDescriptor,
+                orientationHintDeg = computeJpegOrientation(info),
+                config = cfg,
+                enableAudio = includeAudio,
+                hasAudioPermission = hasAudioPerm,
+                noiseReductionAudio = settingsState.audioNoiseReduction,
+                isTimeLapseMode = isTimeLapse
+            )
+            if (started.isSuccess) {
+                try {
+                    usingHardwareCodecRecorder = true
+                    existingBuilder.addTarget(persistentSurface)
+                    applyCommonRequestSettings(existingBuilder, info, isVideo = true)
+                    isRecordingVideo = true
+                    existingSession.setRepeatingRequest(existingBuilder.build(), videoFrameTelemetryCallback, handler)
+                    callbacks.onRecordingStateChanged(true)
+                    return
+                } catch (_: Exception) {
+                    usingHardwareCodecRecorder = false
+                    isRecordingVideo = false
+                    runCatching { existingBuilder.removeTarget(persistentSurface) }
+                    hwVideoRecorder.stopRecordingAndCollectStats(cfg.targetFps, 0, 0, 0L)
+                }
+            }
+        }
+
+        // Fallback Path: Standard MediaRecorder CaptureSession (guaranteed compatibility on legacy HALs)
+        usingHardwareCodecRecorder = false
         val recorder = createMediaRecorder(
-            videoSize = targetSize,
-            fps = targetFps,
+            videoSize = cfg.size,
+            fps = cfg.targetFps,
             target = target,
-            includeAudio = includeAudio,
+            includeAudio = includeAudio && hasAudioPerm,
             isTimeLapse = isTimeLapse
         )
         mediaRecorder = recorder
@@ -1328,7 +1786,7 @@ class Camera2Engine(
                     }
                     captureSession = session
                     try {
-                        session.setRepeatingRequest(builder.build(), null, handler)
+                        session.setRepeatingRequest(builder.build(), videoFrameTelemetryCallback, handler)
                         recorder.start()
                         isRecordingVideo = true
                         callbacks.onRecordingStateChanged(true)
@@ -1346,7 +1804,6 @@ class Camera2Engine(
                 }
             }
 
-            val dynamicProfile = resolveDynamicRangeProfile(info, isVideo = true)
             val outputs = listOf(pSurface, recorderSurface)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 val configs = outputs.map { s ->
@@ -1377,10 +1834,91 @@ class Camera2Engine(
 
     private fun stopVideoRecordingInternal(discard: Boolean) {
         val target = activeVideoTarget
-        val recorder = mediaRecorder
+        val wasHwCodec = usingHardwareCodecRecorder
+        val cfg = activeVideoEncoderConfig
+        val persistentSurface = activePersistentVideoSurface
+        val handler = backgroundHandler
+        val info = currentCameraInfo
         isRecordingVideo = false
+        usingHardwareCodecRecorder = false
         callbacks.onRecordingStateChanged(false)
 
+        if (wasHwCodec) {
+            // Immediately remove video encoder surface from repeating preview -> ZERO viewfinder stall!
+            val builder = previewBuilder
+            val session = captureSession
+            if (builder != null && persistentSurface != null && session != null && handler != null) {
+                runCatching {
+                    builder.removeTarget(persistentSurface)
+                    session.setRepeatingRequest(builder.build(), null, handler)
+                }
+            }
+
+            val requestedFps = cfg?.targetFps ?: settingsState.videoFps.fps
+            val recStats = hwVideoRecorder.stopRecordingAndCollectStats(
+                requestedFps = requestedFps,
+                cameraDeliveredFrames = camFramesDuringRec.get(),
+                cameraLostFrames = camLostFramesDuringRec.get(),
+                startupLatencyMs = startupLatencyMs
+            )
+            activeVideoTarget = null
+
+            if (target != null) {
+                if (discard) {
+                    storage.discardVideoOutput(target)
+                } else {
+                    val verifiedTrackFps = hwVideoRecorder.inspectFinalizedVideoMetadata(target.fileDescriptor)
+                    storage.finalizeVideoOutput(target)
+                    val displayFps = verifiedTrackFps ?: recStats.encodedOutputFps
+                    callbacks.onVideoTelemetryUpdated(
+                        VideoCaptureTelemetry(
+                            requestedFps = requestedFps,
+                            measuredFps = displayFps,
+                            droppedFrames = recStats.droppedFrames,
+                            totalFrames = recStats.encodedFrames + recStats.droppedFrames,
+                            droppedPercent = recStats.droppedPercent,
+                            startupLatencyMs = recStats.startupLatencyMs,
+                            avSyncDriftMs = recStats.avSyncDriftMs,
+                            encoderName = recStats.encoderName,
+                            thermalStatusLabel = VideoEncoderAdvisor.currentThermalStatusLabel(context),
+                            isHardwareAccelerated = recStats.isHardwareAccelerated
+                        )
+                    )
+                    emitSavedVideoItem(
+                        target = target,
+                        cfg = cfg,
+                        actualFps = displayFps,
+                        droppedPercent = recStats.droppedPercent,
+                        startupMs = recStats.startupLatencyMs
+                    )
+                }
+            }
+
+            // Re-warm next hardware encoder in background so next Record press is also instant
+            if (!discard && cfg != null && handler != null && info != null) {
+                val isTimeLapse = currentMode == CameraMode.MORE && currentSubMode == MoreSubMode.TIME_LAPSE
+                val hasAudioPerm = ContextCompat.checkSelfPermission(
+                    context,
+                    Manifest.permission.RECORD_AUDIO
+                ) == PackageManager.PERMISSION_GRANTED
+                handler.post {
+                    val rewarm = hwVideoRecorder.prewarmEncoder(
+                        config = cfg,
+                        enableAudio = !settingsState.muteAudioAndShutter && !isTimeLapse,
+                        hasAudioPermission = hasAudioPerm,
+                        noiseReductionAudio = settingsState.audioNoiseReduction,
+                        isTimeLapseMode = isTimeLapse
+                    )
+                    if (rewarm.isFailure && cameraDevice != null && surfaceTexture != null) {
+                        closeSessionAndReaders()
+                        createCaptureSession(cameraGeneration)
+                    }
+                }
+            }
+            return
+        }
+
+        val recorder = mediaRecorder
         try {
             recorder?.stop()
         } catch (_: Exception) {
@@ -1397,36 +1935,14 @@ class Camera2Engine(
             if (discard) {
                 storage.discardVideoOutput(target)
             } else {
+                val verifiedFps = hwVideoRecorder.inspectFinalizedVideoMetadata(target.fileDescriptor)
                 storage.finalizeVideoOutput(target)
-                val isSlowMoMode = isSlowMoSession ||
-                    (currentMode == CameraMode.MORE && currentSubMode == MoreSubMode.SLOW_MO)
-                val isMultiVideoMode = currentMode == CameraMode.MORE && currentSubMode == MoreSubMode.MULTI_VIDEO
-                val kind = when {
-                    isSlowMoMode -> MediaKind.SLOW_MO
-                    settingsState.videoFormat == VideoFormatOption.DOLBY_VISION_HDR -> MediaKind.DOLBY_HDR_VIDEO
-                    else -> MediaKind.VIDEO
-                }
-                val modeTag = when {
-                    currentMode == CameraMode.PRO && proState.isVideoMode -> "PRO · "
-                    isMultiVideoMode -> "MULTI-VIDEO · "
-                    else -> ""
-                }
-                val meta = if (isSlowMoSession) {
-                    activeHighSpeedProfile?.label ?: "Slow-Mo"
-                } else if (isSlowMoMode) {
-                    "${settingsState.videoResolution.shortLabel} · 60fps Slow-Mo"
-                } else {
-                    "${modeTag}${settingsState.videoResolution.shortLabel} · ${settingsState.videoFps.fps}fps · ${settingsState.videoFormat.shortLabel} · ${settingsState.videoBitrate.shortLabel}"
-                }
-                callbacks.onMediaSaved(
-                    CapturedMediaItem(
-                        uri = target.uri,
-                        fileName = target.fileName,
-                        kind = kind,
-                        timestampMs = System.currentTimeMillis(),
-                        metadataSummary = meta,
-                        isVideo = true
-                    )
+                emitSavedVideoItem(
+                    target = target,
+                    cfg = cfg,
+                    actualFps = verifiedFps ?: cfg?.targetFps?.toFloat() ?: settingsState.videoFps.fps.toFloat(),
+                    droppedPercent = 0f,
+                    startupMs = startupLatencyMs
                 )
             }
         }
@@ -1435,6 +1951,51 @@ class Camera2Engine(
             closeSessionAndReaders()
             createCaptureSession(cameraGeneration)
         }
+    }
+
+    private fun emitSavedVideoItem(
+        target: VideoOutputTarget,
+        cfg: ResolvedVideoEncoderConfig?,
+        actualFps: Float,
+        droppedPercent: Float,
+        startupMs: Long
+    ) {
+        val isSlowMoMode = isSlowMoSession ||
+            (currentMode == CameraMode.MORE && currentSubMode == MoreSubMode.SLOW_MO)
+        val isMultiVideoMode = currentMode == CameraMode.MORE && currentSubMode == MoreSubMode.MULTI_VIDEO
+        val kind = when {
+            isSlowMoMode -> MediaKind.SLOW_MO
+            settingsState.videoFormat == VideoFormatOption.DOLBY_VISION_HDR -> MediaKind.DOLBY_HDR_VIDEO
+            else -> MediaKind.VIDEO
+        }
+        val modeTag = when {
+            currentMode == CameraMode.PRO && proState.isVideoMode -> "PRO · "
+            isMultiVideoMode -> "MULTI-VIDEO · "
+            else -> ""
+        }
+        val resLabel = cfg?.let {
+            when {
+                it.size.width >= 3840 -> "4K"
+                it.size.width >= 1920 -> "1080P"
+                else -> "${it.size.height}P"
+            }
+        } ?: settingsState.videoResolution.shortLabel
+        val fpsFormatted = if (actualFps > 1f) String.format(Locale.US, "%.1ffps", actualFps) else "${settingsState.videoFps.fps}fps"
+        val meta = if (isSlowMoSession) {
+            activeHighSpeedProfile?.label ?: "Slow-Mo"
+        } else {
+            "${modeTag}$resLabel · $fpsFormatted · ${settingsState.videoFormat.shortLabel} · drop ${String.format(Locale.US, "%.1f%%", droppedPercent)} · start ${startupMs}ms"
+        }
+        callbacks.onMediaSaved(
+            CapturedMediaItem(
+                uri = target.uri,
+                fileName = target.fileName,
+                kind = kind,
+                timestampMs = System.currentTimeMillis(),
+                metadataSummary = meta,
+                isVideo = true
+            )
+        )
     }
 
     private fun hasVideoEncoder(mimeType: String): Boolean {
@@ -1566,6 +2127,12 @@ class Camera2Engine(
             image.close()
         }
 
+        val longExpWaiter = pendingLongExpDeferred
+        if (longExpWaiter != null && !longExpWaiter.isCompleted) {
+            longExpWaiter.complete(bytes)
+            return
+        }
+
         if (isPanoramaRecording) {
             panoramaFrames.add(bytes)
             if (panoramaFrames.size >= 4) {
@@ -1593,11 +2160,12 @@ class Camera2Engine(
 
         if (isCollecting) {
             val framesToMerge = readyFrames ?: return
-            callbacks.onProcessingBanner("Processing ${mergeKind.badge}...")
+            callbacks.onProcessingBanner("Fusing ${mergeKind.badge} Pyramid...")
             scope.launch {
                 val merged = ImageProcessingPipeline.mergeHdrFrames(
                     framesToMerge,
-                    nightBoost = mergeKind == MediaKind.NIGHT
+                    nightBoost = mergeKind == MediaKind.NIGHT,
+                    realisticHdrFusion = settingsState.realisticHdrFusion
                 )
                 callbacks.onProcessingBanner(null)
                 if (merged != null) {
@@ -1636,9 +2204,15 @@ class Camera2Engine(
         val scanDoc = currentMode == CameraMode.MORE && currentSubMode == MoreSubMode.SCAN_DOCUMENT
         val underwater = currentMode == CameraMode.MORE && currentSubMode == MoreSubMode.UNDERWATER
         val portraitBokeh = kind == MediaKind.PORTRAIT
+        val activeLog = effectiveLogProfile()
+        val applyHdrRollOff = (kind == MediaKind.HDR || (currentMode == CameraMode.PHOTO && isPhotoHdrEnabled)) &&
+            settingsState.realisticHdrFusion &&
+            activeLog == CameraLogProfile.NONE
         val effectiveFmt = effectivePhotoFormat()
         val (_, residualZoom) = if (info != null) computeHardwareAndResidualZoom(info, zoomRatio) else (1f to 1f)
         val hasPixelTransform = activeFilter != CameraFilter.ORIGINAL ||
+            activeLog != CameraLogProfile.NONE ||
+            applyHdrRollOff ||
             settingsState.photoAspectRatio != AspectRatioOption.RATIO_4_3 ||
             mirrorFront ||
             !watermark.isNullOrBlank() ||
@@ -1670,7 +2244,10 @@ class Camera2Engine(
                 digitalZoomScale = residualZoom,
                 context = context,
                 portraitBokeh = portraitBokeh,
-                underwaterBoost = underwater
+                underwaterBoost = underwater,
+                logProfile = activeLog,
+                useGpuAcceleration = settingsState.gpuAccelerationEnabled,
+                applyRealisticHdrRollOff = applyHdrRollOff
             )
             val resolvedFmt = if (effectiveFmt == PhotoFormatOption.HEIC_HIGH_EFFICIENCY) {
                 PhotoFormatOption.WEBP_HIGH

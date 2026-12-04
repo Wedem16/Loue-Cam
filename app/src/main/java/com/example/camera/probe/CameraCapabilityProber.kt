@@ -12,6 +12,7 @@ import android.media.MediaRecorder
 import android.os.Build
 import android.util.Range
 import android.util.Size
+import com.example.camera.engine.VideoEncoderAdvisor
 import com.example.camera.model.CameraDeviceInfo
 import com.example.camera.model.HardwareLevel
 import com.example.camera.model.HighSpeedProfileConfig
@@ -147,7 +148,8 @@ class CameraCapabilityProber(private val context: Context) {
             val videoSizes = map?.getOutputSizes(MediaRecorder::class.java)?.toList().orEmpty()
                 .sortedByDescending { it.width.toLong() * it.height.toLong() }
 
-            val videoProfiles = buildSupportedVideoProfiles(videoSizes, aeFpsRanges)
+            val videoFpsBySize = computeSupportedFpsBySize(map, videoSizes, aeFpsRanges)
+            val videoProfiles = buildSupportedVideoProfiles(videoSizes, aeFpsRanges, videoFpsBySize)
             val highSpeedProfiles = if (supportsHighSpeedCap && map != null) {
                 buildSupportedHighSpeedProfiles(map)
             } else {
@@ -163,6 +165,8 @@ class CameraCapabilityProber(private val context: Context) {
             val hasOisHardware = oisModes?.any {
                 it != CameraCharacteristics.LENS_OPTICAL_STABILIZATION_MODE_OFF
             } == true
+            val stabModes = chars.get(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES)
+                ?.toList().orEmpty()
 
             // Rear camera flash only
             val flashAvailable = (facing == LensFacing.REAR) &&
@@ -223,6 +227,8 @@ class CameraCapabilityProber(private val context: Context) {
                     supportedAeFpsRanges = aeFpsRanges,
                     supportedVideoProfiles = videoProfiles,
                     supportedHighSpeedProfiles = highSpeedProfiles,
+                    supportedVideoFpsBySize = videoFpsBySize,
+                    availableVideoStabilizationModes = stabModes,
                     isoRange = chars.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE),
                     exposureTimeRangeNs = chars.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE),
                     minFocusDistance = chars.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f,
@@ -267,26 +273,60 @@ class CameraCapabilityProber(private val context: Context) {
         }
     }
 
-    private fun buildSupportedVideoProfiles(
+    private fun computeSupportedFpsBySize(
+        map: StreamConfigurationMap?,
         videoSizes: List<Size>,
         aeFpsRanges: List<Range<Int>>
+    ): Map<String, List<Int>> {
+        val aeMaxFps = aeFpsRanges.maxOfOrNull { it.upper } ?: 30
+        val targets = listOf(Size(3840, 2160), Size(1920, 1080), Size(1280, 720))
+        val out = linkedMapOf<String, List<Int>>()
+        for (target in targets) {
+            val matched = findMatchingVideoSize(videoSizes, target.width, target.height) ?: continue
+            val minDurNs = runCatching {
+                map?.getOutputMinFrameDuration(MediaRecorder::class.java, matched) ?: 0L
+            }.getOrDefault(0L)
+            val sensorFpsCap = if (minDurNs > 0L) {
+                (1_000_000_000.0 / minDurNs.toDouble()).roundToInt()
+            } else {
+                aeMaxFps
+            }
+            val encoderFpsCap = VideoEncoderAdvisor.maxHardwareEncoderFps(matched.width, matched.height)
+            // Tolerate small sensor jitter around 16.7ms (58fps+ counts as 60fps capable)
+            val normalizedCamCap = if (sensorFpsCap >= 56) 60 else sensorFpsCap
+            val effectiveMax = minOf(aeMaxFps, normalizedCamCap, encoderFpsCap)
+            val fpsOptions = buildList {
+                if (aeFpsRanges.any { it.upper >= 24 } || effectiveMax >= 24) add(24)
+                add(30)
+                if (effectiveMax >= 60 && aeFpsRanges.any { it.upper >= 60 }) add(60)
+            }.distinct()
+            out["${matched.width}x${matched.height}"] = fpsOptions
+        }
+        return out
+    }
+
+    private fun buildSupportedVideoProfiles(
+        videoSizes: List<Size>,
+        aeFpsRanges: List<Range<Int>>,
+        videoFpsBySize: Map<String, List<Int>>
     ): List<VideoProfileConfig> {
         val profiles = mutableListOf<VideoProfileConfig>()
-        val supports60 = aeFpsRanges.any { it.upper >= 60 }
         val maxStandardFpsRange = aeFpsRanges.firstOrNull { it.upper <= 30 }
             ?: aeFpsRanges.minByOrNull { it.upper }
             ?: Range(30, 30)
 
         val range60 = aeFpsRanges.firstOrNull { it.lower == 60 && it.upper == 60 }
+            ?: aeFpsRanges.filter { it.upper == 60 }.maxByOrNull { it.lower }
             ?: aeFpsRanges.firstOrNull { it.upper >= 60 }
 
         val range30 = aeFpsRanges.firstOrNull { it.lower == 30 && it.upper == 30 }
             ?: aeFpsRanges.firstOrNull { it.upper == 30 }
             ?: maxStandardFpsRange
 
-        // 4K @ 60fps (when 60fps supported) & 4K @ 30fps
+        // 4K @ verified hardware FPS
         findMatchingVideoSize(videoSizes, 3840, 2160)?.let { uhdSize ->
-            if (supports60 && range60 != null) {
+            val supportedAt4k = videoFpsBySize["${uhdSize.width}x${uhdSize.height}"].orEmpty()
+            if (supportedAt4k.contains(60) && range60 != null) {
                 profiles.add(
                     VideoProfileConfig(
                         id = "4k_60",
@@ -309,9 +349,11 @@ class CameraCapabilityProber(private val context: Context) {
             )
         }
 
-        // 1080p @ 60fps default
+        // 1080p @ 60fps default (when verified by StreamConfigurationMap & VideoCapabilities)
         findMatchingVideoSize(videoSizes, 1920, 1080)?.let { fhdSize ->
-            val fpsRange = if (supports60 && range60 != null) range60 else range30
+            val supportedAtFhd = videoFpsBySize["${fhdSize.width}x${fhdSize.height}"].orEmpty()
+            val can60 = supportedAtFhd.contains(60) && range60 != null
+            val fpsRange = if (can60) range60!! else range30
             val fpsVal = fpsRange.upper.coerceAtMost(60)
             profiles.add(
                 VideoProfileConfig(
@@ -323,7 +365,7 @@ class CameraCapabilityProber(private val context: Context) {
                     isDefault = true
                 )
             )
-            if (supports60 && range30.upper != fpsVal) {
+            if (can60 && range30.upper != fpsVal) {
                 profiles.add(
                     VideoProfileConfig(
                         id = "1080p_${range30.upper}",
@@ -338,7 +380,9 @@ class CameraCapabilityProber(private val context: Context) {
 
         // 720p @ 60fps
         findMatchingVideoSize(videoSizes, 1280, 720)?.let { hdSize ->
-            val fpsRange = if (supports60 && range60 != null) range60 else range30
+            val supportedAtHd = videoFpsBySize["${hdSize.width}x${hdSize.height}"].orEmpty()
+            val can60 = supportedAtHd.contains(60) && range60 != null
+            val fpsRange = if (can60) range60!! else range30
             val fpsVal = fpsRange.upper.coerceAtMost(60)
             profiles.add(
                 VideoProfileConfig(

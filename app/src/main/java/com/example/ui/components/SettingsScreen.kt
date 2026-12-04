@@ -77,6 +77,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.camera.model.AspectRatioOption
+import com.example.camera.model.CameraLogProfile
 import com.example.camera.model.CameraSettingsState
 import com.example.camera.model.CameraUiState
 import com.example.camera.model.GridOverlayType
@@ -107,6 +108,7 @@ private enum class SettingsPickerDialog {
     VIDEO_BITRATE,
     VIDEO_ASPECT,
     VIDEO_EIS,
+    LOG_PROFILE,
     TIMER,
     QUICK_LAUNCH
 }
@@ -121,6 +123,7 @@ fun SettingsScreen(
     onSetVideoResFps: (VideoResolutionOption, VideoFpsOption) -> Unit,
     onSetVideoFormat: (VideoFormatOption) -> Unit,
     onSetVideoBitrate: (VideoBitrateOption) -> Unit,
+    onSelectLogProfile: (CameraLogProfile) -> Unit,
     onToggleOis: (Boolean) -> Unit,
     onRequestLocationTag: () -> Unit,
     onOpenDiagnostics: () -> Unit,
@@ -224,6 +227,24 @@ fun SettingsScreen(
                         testTag = "setting_ai_actions",
                         onClick = { activePicker = SettingsPickerDialog.AI_BUTTON }
                     )
+                    CardDivider()
+                    SettingsSwitchRow(
+                        icon = Icons.Outlined.Bolt,
+                        title = "GPU shader acceleration",
+                        subtitle = "OpenGL ES 3.0 LUT/Log/HDR post-processing & API 33+ AGSL viewfinder.",
+                        checked = s.gpuAccelerationEnabled,
+                        testTag = "setting_gpu_accel",
+                        onCheckedChange = { v -> onUpdateSettings { it.copy(gpuAccelerationEnabled = v) } }
+                    )
+                    CardDivider()
+                    SettingsSwitchRow(
+                        icon = Icons.Outlined.Speed,
+                        title = "Sustained performance (No throttling)",
+                        subtitle = "Keep GPU/NPU clocks steady for 60fps video and 30s long exposures.",
+                        checked = s.sustainedPerformanceEnabled,
+                        testTag = "setting_sustained_perf",
+                        onCheckedChange = { v -> onUpdateSettings { it.copy(sustainedPerformanceEnabled = v) } }
+                    )
                 }
             }
 
@@ -276,10 +297,19 @@ fun SettingsScreen(
                     SettingsSwitchRow(
                         icon = Icons.Outlined.AutoAwesome,
                         title = "Auto AI enhance after capture",
-                        subtitle = "Automatically balance exposure & natural color with Gemini after shooting without oversharpening.",
+                        subtitle = "Offline HONOR 600 ONNX AI engine (scene ISP, detail & HDR tone, portrait identity guard) — saves enhanced copy separately.",
                         checked = uiState.isAiEnhanceEnabled,
                         testTag = "setting_auto_ai_enhance",
                         onCheckedChange = { onToggleAutoAiEnhance() }
+                    )
+                    CardDivider()
+                    SettingsSwitchRow(
+                        icon = Icons.Outlined.HdrOn,
+                        title = "Realistic Smart-HDR fusion",
+                        subtitle = "Multi-frame -2/0/+1.3 EV Laplacian pyramid fusion & natural highlight roll-off.",
+                        checked = s.realisticHdrFusion,
+                        testTag = "setting_realistic_hdr",
+                        onCheckedChange = { v -> onUpdateSettings { it.copy(realisticHdrFusion = v) } }
                     )
                     CardDivider()
                     SettingsSwitchRow(
@@ -311,6 +341,15 @@ fun SettingsScreen(
                         trailingValue = s.videoFormat.shortLabel,
                         testTag = "setting_video_format",
                         onClick = { activePicker = SettingsPickerDialog.VIDEO_FORMAT }
+                    )
+                    CardDivider()
+                    SettingsNavRow(
+                        icon = Icons.Outlined.Tune,
+                        title = "Log color profile",
+                        trailingValue = s.logProfile.shortLabel,
+                        subtitle = "Apple Log, Magic-Log, S-Log3, LogC4, C-Log2, HLG",
+                        testTag = "setting_log_profile",
+                        onClick = { activePicker = SettingsPickerDialog.LOG_PROFILE }
                     )
                     CardDivider()
                     SettingsNavRow(
@@ -543,6 +582,7 @@ fun SettingsScreen(
             onSelectResFps = onSetVideoResFps,
             onSelectFormat = onSetVideoFormat,
             onSelectBitrate = onSetVideoBitrate,
+            onSelectLogProfile = onSelectLogProfile,
             onToggleOis = { onToggleOis(!s.oisEnabled) },
             onToggleEis = { onUpdateSettings { it.copy(eisEnabled = !it.eisEnabled) } },
             onToggleHorizonLock = {
@@ -552,6 +592,19 @@ fun SettingsScreen(
                 }
             },
             onCropMarginChange = { m -> onUpdateSettings { it.copy(eisCropMarginPercent = m) } },
+            onDismiss = { activePicker = SettingsPickerDialog.NONE }
+        )
+    }
+
+    if (activePicker == SettingsPickerDialog.LOG_PROFILE) {
+        SingleSelectSheet(
+            title = "Camera Log Color Profile",
+            options = CameraLogProfile.entries.map { profile ->
+                Triple(profile.label, profile.description, s.logProfile == profile) to {
+                    onSelectLogProfile(profile)
+                    activePicker = SettingsPickerDialog.NONE
+                }
+            },
             onDismiss = { activePicker = SettingsPickerDialog.NONE }
         )
     }
@@ -715,11 +768,13 @@ fun SettingsScreen(
             text = {
                 Text(
                     "Calibrated for Honor 600 (200MP 1/1.4\" f/1.9 23mm rear / 12.5MP f/2.0 21mm front) on Android 17 (API 37).\n\n" +
-                        "Engine: Camera2 Level 3 + CameraX ready\n" +
+                        "Engine: Camera2 Level 3 + Sustained Performance + OpenGL ES 3.0 & AGSL GPU Shaders\n" +
+                        "Pro Shutter & Log: 1/8000s to 30s long exposure; Apple Log, Magic-Log, S-Log3, LogC4, C-Log2 & HLG\n" +
+                        "Smart-HDR: 3-Bracket EV (-2/0/+1.3) anti-ghosting 4-level Laplacian pyramid fusion\n" +
+                        "Offline AI: ONNX Runtime Mobile (Scene ISP + Detail Restore + 2× ESPCN SR + Portrait Identity Guard)\n" +
                         "Photo Formats: JPG 94%, JPG 100%, PNG Lossless, WebP Lossless, WebP High Efficiency, HEIC/HEIF, RAW DNG, RAW+JPG\n" +
                         "Stabilization: Hardware OIS (when supported) + Gyroscope EIS & Horizon Lock\n" +
-                        "Color & AI: 16 Live ColorMatrix LUTs + Auto Gemini Natural Enhance & AI Photo Studio\n" +
-                        "Video: 4K@60/30fps, Dolby Vision HDR, HDR10+, HDR10, HLG10, LOG 10-bit, AV1, VP9 WebM, HEVC, H.264 (15–150 Mbps)."
+                        "Video: True 60/30fps low-latency hardware MediaCodec, Dolby Vision HDR, HDR10+, HDR10, HLG10, LOG 10-bit, AV1, VP9 WebM, HEVC, H.264."
                 )
             },
             confirmButton = {

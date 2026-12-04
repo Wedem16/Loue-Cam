@@ -468,6 +468,15 @@ fun HonorBottomDeck(
                     .padding(bottom = 4.dp)
                     .testTag("rec_timer_label")
             )
+        } else if (uiState.longExposureRemainingSec > 0) {
+            Text(
+                text = "EXPOSING ${uiState.longExposureRemainingSec}s / ${uiState.longExposureTotalSec}s · TAP TO SAVE",
+                style = MaterialTheme.typography.labelLarge,
+                color = StudioAmber,
+                modifier = Modifier
+                    .padding(bottom = 4.dp)
+                    .testTag("long_exposure_timer_label")
+            )
         } else if (uiState.burstCount > 0) {
             Text(
                 text = "BURST ×${uiState.burstCount}",
@@ -531,14 +540,20 @@ fun HonorBottomDeck(
                     }
                 }
 
-                // Honor-style Shutter Button (White circle for Photo/Pro Photo, Red circle/square for Video/Pro Video)
+                // Honor-style Shutter Button (White circle for Photo/Pro Photo, Red circle/square for Video/Pro Video, Amber square for Long Exposure)
                 Box(
                     modifier = Modifier
                         .size(76.dp)
                         .clip(CircleShape)
                         .border(
                             width = 2.5.dp,
-                            color = if (isVideoLike) Color(0x66FFFFFF) else Color(0x55FFFFFF),
+                            color = if (uiState.longExposureRemainingSec > 0) {
+                                StudioAmber
+                            } else if (isVideoLike) {
+                                Color(0x66FFFFFF)
+                            } else {
+                                Color(0x55FFFFFF)
+                            },
                             shape = CircleShape
                         )
                         .padding(5.dp)
@@ -561,6 +576,13 @@ fun HonorBottomDeck(
                                 .size(28.dp)
                                 .clip(RoundedCornerShape(6.dp))
                                 .background(RecordCrimson)
+                        )
+                    } else if (uiState.longExposureRemainingSec > 0) {
+                        Box(
+                            modifier = Modifier
+                                .size(28.dp)
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(StudioAmber)
                         )
                     } else {
                         Box(

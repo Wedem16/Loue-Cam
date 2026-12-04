@@ -43,6 +43,7 @@ googleid = "1.1.1"
 media3 = "1.5.1"
 mlkitSegmentationSelfie = "16.0.0-beta6"
 mlkitTextRecognition = "16.0.1"
+onnxruntime = "1.22.0"
 
 
 [libraries]
@@ -101,6 +102,8 @@ androidx-media3-exoplayer = { group = "androidx.media3", name = "media3-exoplaye
 androidx-media3-ui = { group = "androidx.media3", name = "media3-ui", version.ref = "media3" }
 mlkit-segmentation-selfie = { group = "com.google.mlkit", name = "segmentation-selfie", version.ref = "mlkitSegmentationSelfie" }
 mlkit-text-recognition = { group = "com.google.mlkit", name = "text-recognition", version.ref = "mlkitTextRecognition" }
+onnxruntime-android = { group = "com.microsoft.onnxruntime", name = "onnxruntime-android", version.ref = "onnxruntime" }
+onnxruntime-jvm = { group = "com.microsoft.onnxruntime", name = "onnxruntime", version.ref = "onnxruntime" }
 
 
 [plugins]

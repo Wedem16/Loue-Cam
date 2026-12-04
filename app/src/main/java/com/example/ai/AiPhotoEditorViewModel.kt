@@ -163,6 +163,49 @@ class AiPhotoEditorViewModel(application: Application) : AndroidViewModel(applic
         }
     }
 
+    fun applyHonorOfflineEnhancement() {
+        val inputBitmap = _state.value.sourceBitmap ?: run {
+            _state.update {
+                it.copy(status = AiEditStatus.Error("Select or capture a photo first before enhancing."))
+            }
+            return
+        }
+        activeEditJob?.cancel()
+        activeEditJob = viewModelScope.launch {
+            _state.update {
+                it.copy(
+                    status = AiEditStatus.Loading("HONOR 600 AI Engine (Offline ONNX)"),
+                    showOriginalPreview = false,
+                    hasSavedCurrentEdit = false
+                )
+            }
+            val res = com.example.camera.ai.HonorAiEnhancementEngine.enhancePhoto(
+                context = getApplication(),
+                sourceBitmap = inputBitmap
+            )
+            res.onSuccess { enhanced ->
+                _state.update {
+                    it.copy(
+                        status = AiEditStatus.Success(
+                            editedBitmap = enhanced.bitmap,
+                            promptUsed = enhanced.summary
+                        ),
+                        showOriginalPreview = false,
+                        hasSavedCurrentEdit = false
+                    )
+                }
+            }.onFailure { err ->
+                _state.update {
+                    it.copy(
+                        status = AiEditStatus.Error(
+                            err.localizedMessage ?: "Offline HONOR AI enhancement failed."
+                        )
+                    )
+                }
+            }
+        }
+    }
+
     fun cancelActiveEdit() {
         activeEditJob?.cancel()
         activeEditJob = null

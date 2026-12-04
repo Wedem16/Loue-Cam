@@ -20,7 +20,14 @@ import kotlin.math.hypot
 
 object MlKitProcessors {
 
-    suspend fun applyPortraitBokeh(src: Bitmap): Bitmap = withContext(Dispatchers.Default) {
+    data class SubjectMask(
+        val width: Int,
+        val height: Int,
+        val weights: FloatArray,
+        val hasSubject: Boolean
+    )
+
+    suspend fun extractSubjectMask(src: Bitmap): SubjectMask? = withContext(Dispatchers.Default) {
         val options = SelfieSegmenterOptions.Builder()
             .setDetectorMode(SelfieSegmenterOptions.SINGLE_IMAGE_MODE)
             .build()
@@ -42,27 +49,41 @@ object MlKitProcessors {
             runCatching { segmenter.close() }
         }
 
+        val maskW = mask?.width ?: 0
+        val maskH = mask?.height ?: 0
+        val maskBuf: FloatBuffer? = mask?.buffer?.apply { rewind() }?.asFloatBuffer()
+        if (maskBuf == null || maskW <= 0 || maskH <= 0) {
+            return@withContext null
+        }
+
+        var maxConf = 0f
+        var highConfCount = 0
+        val arr = FloatArray(maskW * maskH)
+        for (i in arr.indices) {
+            val v = maskBuf.get().coerceIn(0f, 1f)
+            arr[i] = v
+            if (v > maxConf) maxConf = v
+            if (v >= 0.55f) highConfCount++
+        }
+        val coverage = highConfCount.toFloat() / arr.size.coerceAtLeast(1).toFloat()
+        SubjectMask(
+            width = maskW,
+            height = maskH,
+            weights = arr,
+            hasSubject = maxConf >= 0.48f && coverage >= 0.025f
+        )
+    }
+
+    suspend fun applyPortraitBokeh(src: Bitmap): Bitmap = withContext(Dispatchers.Default) {
+        val subjectMask = extractSubjectMask(src)
         val w = src.width
         val h = src.height
         val blurred = createSmoothBokehBitmap(src)
 
-        val maskW = mask?.width ?: 0
-        val maskH = mask?.height ?: 0
-        val maskBuf: FloatBuffer? = mask?.buffer?.apply { rewind() }?.asFloatBuffer()
-        var hasSubject = false
-        val maskFloats = if (maskBuf != null && maskW > 0 && maskH > 0) {
-            FloatArray(maskW * maskH).also { arr ->
-                var maxConf = 0f
-                for (i in arr.indices) {
-                    val v = maskBuf.get()
-                    arr[i] = v
-                    if (v > maxConf) maxConf = v
-                }
-                hasSubject = maxConf >= 0.45f
-            }
-        } else {
-            null
-        }
+        val maskW = subjectMask?.width ?: 0
+        val maskH = subjectMask?.height ?: 0
+        val maskFloats = subjectMask?.weights
+        val hasSubject = subjectMask?.hasSubject == true
 
         val srcPixels = IntArray(w * h)
         val blurPixels = IntArray(w * h)

@@ -29,6 +29,7 @@ class SensorTelemetryManager(context: Context) : SensorEventListener {
     private val rotationMatrix = FloatArray(9)
     private val orientationAngles = FloatArray(3)
     private var lastGyroTimestampNs: Long = 0L
+    private var lastEmitElapsedMs: Long = 0L
     private var integratedOffsetX = 0f
     private var integratedOffsetY = 0f
 
@@ -44,11 +45,12 @@ class SensorTelemetryManager(context: Context) : SensorEventListener {
     fun start() {
         val manager = sensorManager ?: return
         lastGyroTimestampNs = 0L
+        lastEmitElapsedMs = 0L
         gyroSensor?.let {
-            manager.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME)
+            manager.registerListener(this, it, SensorManager.SENSOR_DELAY_UI)
         }
         if (rotationSensor != null) {
-            manager.registerListener(this, rotationSensor, SensorManager.SENSOR_DELAY_GAME)
+            manager.registerListener(this, rotationSensor, SensorManager.SENSOR_DELAY_UI)
         } else {
             accelSensor?.let {
                 manager.registerListener(this, it, SensorManager.SENSOR_DELAY_UI)
@@ -76,12 +78,20 @@ class SensorTelemetryManager(context: Context) : SensorEventListener {
     }
 
     private fun handleGyroscope(event: SensorEvent) {
+        if (!eisEnabled) {
+            if (integratedOffsetX != 0f || integratedOffsetY != 0f) {
+                integratedOffsetX = 0f
+                integratedOffsetY = 0f
+                _telemetry.update { it.copy(eisOffsetX = 0f, eisOffsetY = 0f) }
+            }
+            return
+        }
         val wx = event.values[0]
         val wy = event.values[1]
         val wz = event.values[2]
         val magnitude = sqrt(wx * wx + wy * wy + wz * wz)
 
-        if (lastGyroTimestampNs != 0L && eisEnabled) {
+        if (lastGyroTimestampNs != 0L) {
             val dt = ((event.timestamp - lastGyroTimestampNs) / 1_000_000_000f).coerceIn(0f, 0.05f)
             // High-pass leaky integrator for EIS hand-shake compensation within crop margin
             val maxShift = (cropMarginPercent / 100f).coerceIn(0.05f, 0.25f) * 0.45f
@@ -89,11 +99,12 @@ class SensorTelemetryManager(context: Context) : SensorEventListener {
                 .coerceIn(-maxShift, maxShift)
             integratedOffsetY = (integratedOffsetY * 0.88f + wx * dt * 0.35f)
                 .coerceIn(-maxShift, maxShift)
-        } else if (!eisEnabled) {
-            integratedOffsetX = 0f
-            integratedOffsetY = 0f
         }
         lastGyroTimestampNs = event.timestamp
+
+        val nowMs = android.os.SystemClock.elapsedRealtime()
+        if (nowMs - lastEmitElapsedMs < 16L) return
+        lastEmitElapsedMs = nowMs
 
         _telemetry.update {
             it.copy(
@@ -109,12 +120,14 @@ class SensorTelemetryManager(context: Context) : SensorEventListener {
         SensorManager.getOrientation(rotationMatrix, orientationAngles)
         val pitchDeg = Math.toDegrees(orientationAngles[1].toDouble()).toFloat()
         val rollDeg = Math.toDegrees(orientationAngles[2].toDouble()).toFloat()
-        val aligned = abs(rollDeg) < 1.2f && abs(abs(pitchDeg) - 90f) < 90f && abs(rollDeg) < 1.2f
         val horizonComp = if (horizonLockEnabled) {
             (-rollDeg).coerceIn(-45f, 45f)
         } else {
             0f
         }
+        val nowMs = android.os.SystemClock.elapsedRealtime()
+        if (nowMs - lastEmitElapsedMs < 20L) return
+        lastEmitElapsedMs = nowMs
 
         _telemetry.update {
             it.copy(
@@ -135,6 +148,9 @@ class SensorTelemetryManager(context: Context) : SensorEventListener {
             atan2(az.toDouble(), sqrt((ax * ax + ay * ay).toDouble()))
         ).toFloat()
         val horizonComp = if (horizonLockEnabled) (-rollDeg).coerceIn(-45f, 45f) else 0f
+        val nowMs = android.os.SystemClock.elapsedRealtime()
+        if (nowMs - lastEmitElapsedMs < 25L) return
+        lastEmitElapsedMs = nowMs
 
         _telemetry.update {
             it.copy(

@@ -65,7 +65,7 @@ android {
   }
   testOptions { unitTests { isIncludeAndroidResources = true } }
   androidResources {
-    noCompress += listOf("tflite", "bin")
+    noCompress += listOf("tflite", "bin", "onnx")
   }
   dependenciesInfo {
     includeInApk = false
@@ -128,6 +128,7 @@ dependencies {
   implementation(libs.androidx.media3.ui)
   implementation(libs.mlkit.segmentation.selfie)
   implementation(libs.mlkit.text.recognition)
+  implementation(libs.onnxruntime.android)
   // implementation(libs.logging.interceptor)
   // implementation(libs.moshi.kotlin)
   // implementation(libs.okhttp)
@@ -138,6 +139,7 @@ dependencies {
   testImplementation(libs.androidx.junit)
   testImplementation(libs.junit)
   testImplementation(libs.kotlinx.coroutines.test)
+  testImplementation(libs.onnxruntime.jvm)
   testImplementation(libs.robolectric)
   androidTestImplementation(platform(libs.androidx.compose.bom))
   androidTestImplementation(libs.androidx.compose.ui.test.junit4)

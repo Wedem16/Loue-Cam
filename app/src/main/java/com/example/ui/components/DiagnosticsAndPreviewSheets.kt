@@ -12,6 +12,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -24,6 +25,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
@@ -57,10 +59,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.media3.common.MediaItem
@@ -70,6 +75,7 @@ import coil.compose.AsyncImage
 import com.example.R
 import com.example.camera.model.CameraDeviceInfo
 import com.example.camera.model.CameraUiState
+import com.example.camera.model.CapturedMediaItem
 import com.example.camera.processing.MlKitProcessors
 import com.example.ui.theme.CrispOffWhite
 import com.example.ui.theme.DeepAmberContainer
@@ -190,6 +196,17 @@ fun HardwareDiagnosticsSheet(
                             color = MutedSlate
                         )
 
+                        val videoFpsCaps = cam.supportedVideoFpsBySize.entries.joinToString(" | ") { (sz, fpsList) ->
+                            "$sz -> max ${fpsList.maxOrNull() ?: 30}fps"
+                        }
+                        if (videoFpsCaps.isNotEmpty()) {
+                            Text(
+                                text = "Verified Video Caps: $videoFpsCaps",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = TelemetryEmerald
+                            )
+                        }
+
                         val hsStr = cam.supportedHighSpeedProfiles.joinToString(", ") { it.label }
                         Text(
                             text = "Constrained High-Speed: ${hsStr.ifEmpty { "Unsupported" }}",
@@ -207,6 +224,7 @@ fun HardwareDiagnosticsSheet(
 @Composable
 fun QuickPreviewSheet(
     uiState: CameraUiState,
+    onEnhanceOffline: (Uri, (CapturedMediaItem?) -> Unit) -> Unit = { _, cb -> cb(null) },
     onOpenAiEditor: (Uri?) -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -214,6 +232,9 @@ fun QuickPreviewSheet(
     val scope = rememberCoroutineScope()
     var selectedItem by remember(uiState.latestMedia) { mutableStateOf(uiState.latestMedia) }
     var pickedExternalUri by remember { mutableStateOf<Uri?>(null) }
+    var showBeforeOriginal by remember { mutableStateOf(false) }
+    var isHoldingCompare by remember { mutableStateOf(false) }
+    var isEnhancingOffline by remember { mutableStateOf(false) }
     var isScanningOcr by remember { mutableStateOf(false) }
     var extractedOcrText by remember { mutableStateOf<String?>(null) }
     var ocrError by remember { mutableStateOf<String?>(null) }
@@ -227,6 +248,7 @@ fun QuickPreviewSheet(
                 )
             }
             pickedExternalUri = uri
+            showBeforeOriginal = false
         }
     }
 
@@ -274,7 +296,16 @@ fun QuickPreviewSheet(
                 }
             }
 
-            val previewUri = pickedExternalUri ?: selectedItem?.uri
+            val activeItem = if (pickedExternalUri == null) selectedItem else null
+            val beforeOriginalUri = activeItem?.pairedOriginalUri
+            val hasBeforeAfter = beforeOriginalUri != null
+            val showingOriginalNow = hasBeforeAfter && (showBeforeOriginal || isHoldingCompare)
+            val previewUri = when {
+                pickedExternalUri != null -> pickedExternalUri
+                showingOriginalNow -> beforeOriginalUri
+                else -> selectedItem?.uri
+            }
+            val actionSourceUri = pickedExternalUri ?: selectedItem?.uri
             val pickedMimeType = remember(pickedExternalUri) {
                 pickedExternalUri?.let { uri ->
                     runCatching { context.contentResolver.getType(uri) }.getOrNull()
@@ -292,7 +323,22 @@ fun QuickPreviewSheet(
                     .height(260.dp)
                     .clip(RoundedCornerShape(16.dp))
                     .background(ObsidianCanvas)
-                    .border(1.dp, SlateBorder, RoundedCornerShape(16.dp)),
+                    .border(
+                        1.dp,
+                        if (hasBeforeAfter && !showingOriginalNow) StudioAmber.copy(alpha = 0.65f) else SlateBorder,
+                        RoundedCornerShape(16.dp)
+                    )
+                    .pointerInput(hasBeforeAfter) {
+                        if (hasBeforeAfter) {
+                            detectTapGestures(
+                                onPress = {
+                                    isHoldingCompare = true
+                                    tryAwaitRelease()
+                                    isHoldingCompare = false
+                                }
+                            )
+                        }
+                    },
                 contentAlignment = Alignment.Center
             ) {
                 if (previewUri != null) {
@@ -310,6 +356,21 @@ fun QuickPreviewSheet(
                             contentScale = ContentScale.Fit,
                             modifier = Modifier.fillMaxWidth()
                         )
+                        if (hasBeforeAfter) {
+                            Text(
+                                text = if (showingOriginalNow) "BEFORE · ORIGINAL" else "AFTER · HONOR AI",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (showingOriginalNow) CrispOffWhite else StudioAmber,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier
+                                    .align(Alignment.TopStart)
+                                    .padding(10.dp)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(Color(0xB810151B))
+                                    .padding(horizontal = 8.dp, vertical = 4.dp)
+                                    .testTag("preview_before_after_badge")
+                            )
+                        }
                     }
                 } else {
                     Column(
@@ -331,9 +392,62 @@ fun QuickPreviewSheet(
                 }
             }
 
+            if (hasBeforeAfter) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(GraphiteSurface)
+                            .border(1.dp, SlateBorder, RoundedCornerShape(10.dp))
+                            .padding(2.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(if (showBeforeOriginal) StudioAmber else Color.Transparent)
+                                .clickable { showBeforeOriginal = true }
+                                .padding(horizontal = 12.dp, vertical = 6.dp)
+                                .testTag("preview_toggle_before")
+                        ) {
+                            Text(
+                                text = "Before",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = if (showBeforeOriginal) ObsidianCanvas else CrispOffWhite,
+                                fontWeight = if (showBeforeOriginal) FontWeight.SemiBold else FontWeight.Normal
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(if (!showBeforeOriginal) StudioAmber else Color.Transparent)
+                                .clickable { showBeforeOriginal = false }
+                                .padding(horizontal = 12.dp, vertical = 6.dp)
+                                .testTag("preview_toggle_after")
+                        ) {
+                            Text(
+                                text = "After · HONOR AI",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = if (!showBeforeOriginal) ObsidianCanvas else CrispOffWhite,
+                                fontWeight = if (!showBeforeOriginal) FontWeight.SemiBold else FontWeight.Normal
+                            )
+                        }
+                    }
+                    Text(
+                        text = "Hold photo to peek Original",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MutedSlate
+                    )
+                }
+            }
+
             if (pickedExternalUri == null && selectedItem != null) {
+                val aiDetail = selectedItem!!.aiEnhancementSummary?.let { "\n$it" } ?: ""
                 Text(
-                    text = "${selectedItem!!.fileName}\n${selectedItem!!.metadataSummary}",
+                    text = "${selectedItem!!.fileName}\n${selectedItem!!.metadataSummary}$aiDetail",
                     style = MaterialTheme.typography.labelSmall,
                     color = MutedSlate
                 )
@@ -357,6 +471,7 @@ fun QuickPreviewSheet(
                                 )
                                 .clickable {
                                     pickedExternalUri = null
+                                    showBeforeOriginal = false
                                     selectedItem = item
                                 },
                             contentAlignment = Alignment.Center
@@ -382,7 +497,7 @@ fun QuickPreviewSheet(
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 OutlinedButton(
                     onClick = {
@@ -404,11 +519,40 @@ fun QuickPreviewSheet(
                         contentDescription = null,
                         modifier = Modifier.size(18.dp)
                     )
-                    Spacer(modifier = Modifier.size(6.dp))
-                    Text("Photo Picker")
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text("Picker", maxLines = 1)
                 }
 
-                if (!isVideoPreview && previewUri != null) {
+                if (!isVideoPreview && actionSourceUri != null) {
+                    OutlinedButton(
+                        enabled = !isEnhancingOffline,
+                        onClick = {
+                            isEnhancingOffline = true
+                            onEnhanceOffline(actionSourceUri) { enhancedItem ->
+                                isEnhancingOffline = false
+                                if (enhancedItem != null) {
+                                    pickedExternalUri = null
+                                    showBeforeOriginal = false
+                                    selectedItem = enhancedItem
+                                }
+                            }
+                        },
+                        modifier = Modifier
+                            .weight(1f)
+                            .defaultMinSize(minHeight = 48.dp)
+                            .testTag("preview_honor_ai_enhance_button")
+                    ) {
+                        if (isEnhancingOffline) {
+                            CircularProgressIndicator(
+                                color = StudioAmber,
+                                strokeWidth = 2.dp,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        } else {
+                            Text("HONOR AI", color = StudioAmber, maxLines = 1)
+                        }
+                    }
+
                     OutlinedButton(
                         enabled = !isScanningOcr,
                         onClick = {
@@ -416,7 +560,7 @@ fun QuickPreviewSheet(
                             ocrError = null
                             extractedOcrText = null
                             scope.launch {
-                                val res = MlKitProcessors.extractDocumentText(context, previewUri)
+                                val res = MlKitProcessors.extractDocumentText(context, actionSourceUri)
                                 isScanningOcr = false
                                 res.onSuccess { extractedOcrText = it }
                                     .onFailure { ocrError = it.localizedMessage ?: "No text detected" }
@@ -443,13 +587,12 @@ fun QuickPreviewSheet(
                     }
 
                     Button(
-                        onClick = { onOpenAiEditor(previewUri) },
+                        onClick = { onOpenAiEditor(actionSourceUri) },
                         colors = ButtonDefaults.buttonColors(
                             containerColor = DeepAmberContainer,
                             contentColor = StudioAmber
                         ),
                         modifier = Modifier
-                            .weight(1f)
                             .defaultMinSize(minHeight = 48.dp)
                             .testTag("preview_ai_edit_button")
                     ) {
@@ -458,8 +601,6 @@ fun QuickPreviewSheet(
                             contentDescription = stringResource(R.string.cd_ai_photo_editor),
                             modifier = Modifier.size(18.dp)
                         )
-                        Spacer(modifier = Modifier.size(6.dp))
-                        Text("AI Edit")
                     }
                 }
 
@@ -478,17 +619,14 @@ fun QuickPreviewSheet(
                             contentColor = ObsidianCanvas
                         ),
                         modifier = Modifier
-                            .weight(1f)
                             .defaultMinSize(minHeight = 48.dp)
                             .testTag("share_capture_button")
                     ) {
                         Icon(
                             imageVector = Icons.Outlined.Share,
-                            contentDescription = null,
+                            contentDescription = "Share capture",
                             modifier = Modifier.size(18.dp)
                         )
-                        Spacer(modifier = Modifier.size(6.dp))
-                        Text("Share")
                     }
                 }
             }
