@@ -82,7 +82,7 @@ class ExampleUnitTest {
   }
 
   @Test
-  fun `all 15 creative filter LUTs have valid 65x65x65 cube asset files`() {
+  fun `all 15 creative filter LUTs have valid 33x33x33 cube asset files`() {
     val creative = CameraFilter.entries.filter { it != CameraFilter.ORIGINAL }
     assertEquals(15, creative.size)
     val assetDirs = listOf(
@@ -96,11 +96,11 @@ class ExampleUnitTest {
       val relPath = com.example.camera.processing.CubeLutEngine.assetPathForFilter(filter)
       assertTrue("Missing asset path for $filter", relPath != null)
       val file = java.io.File(assetsRoot, relPath!!)
-      assertTrue("Missing LUT file ${file.path}", file.exists() && file.length() > 5_000_000L)
+      assertTrue("Missing LUT file ${file.path}", file.exists() && file.length() > 500_000L)
       val parsed = file.inputStream().use {
         com.example.camera.processing.CubeLutEngine.parseCubeStream(it)
       }
-      assertTrue("Failed to parse LUT ${file.path}", parsed != null && parsed.size == 65)
+      assertTrue("Failed to parse LUT ${file.path}", parsed != null && parsed.size == 33)
     }
   }
 }

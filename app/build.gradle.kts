@@ -65,7 +65,7 @@ android {
   }
   testOptions { unitTests { isIncludeAndroidResources = true } }
   androidResources {
-    noCompress += listOf("cube", "tflite", "bin")
+    noCompress += listOf("tflite", "bin")
   }
   dependenciesInfo {
     includeInApk = false

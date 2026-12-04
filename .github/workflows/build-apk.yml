@@ -78,6 +78,18 @@ jobs:
         if: ${{ github.event_name != 'workflow_dispatch' || inputs.build_type == 'debug' || inputs.build_type == 'both' }}
         run: gradle assembleDebug --no-daemon --stacktrace
 
+      - name: Verify Debug APK integrity
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.build_type == 'debug' || inputs.build_type == 'both' }}
+        run: |
+          APK=$(find app/build/outputs/apk/debug -name "*.apk" | head -n 1)
+          test -n "$APK"
+          ls -lh "$APK"
+          unzip -tq "$APK"
+          BT_DIR=$(find "$ANDROID_SDK_ROOT/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)
+          "$BT_DIR/zipalign" -c -v 4 "$APK" | tail -n 5
+          "$BT_DIR/apksigner" verify --verbose "$APK"
+          "$BT_DIR/aapt2" dump badging "$APK" | head -n 20
+
       - name: Upload Debug APK
         if: ${{ github.event_name != 'workflow_dispatch' || inputs.build_type == 'debug' || inputs.build_type == 'both' }}
         uses: actions/upload-artifact@v4
@@ -115,6 +127,18 @@ jobs:
         run: |
           echo "$RELEASE_KEYSTORE_BASE64" | base64 -d > my-upload-key.jks
           gradle assembleRelease --no-daemon --stacktrace
+
+      - name: Verify Release APK integrity
+        if: ${{ steps.release_signing.outputs.ready == 'true' && ((github.event_name == 'workflow_dispatch' && (inputs.build_type == 'release' || inputs.build_type == 'both')) || github.event_name == 'push') }}
+        run: |
+          APK=$(find app/build/outputs/apk/release -name "*.apk" | head -n 1)
+          test -n "$APK"
+          ls -lh "$APK"
+          unzip -tq "$APK"
+          BT_DIR=$(find "$ANDROID_SDK_ROOT/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)
+          "$BT_DIR/zipalign" -c -v 4 "$APK" | tail -n 5
+          "$BT_DIR/apksigner" verify --verbose "$APK"
+          "$BT_DIR/aapt2" dump badging "$APK" | head -n 20
 
       - name: Upload Release APK
         if: ${{ steps.release_signing.outputs.ready == 'true' && ((github.event_name == 'workflow_dispatch' && (inputs.build_type == 'release' || inputs.build_type == 'both')) || github.event_name == 'push') }}
