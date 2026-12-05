@@ -12,9 +12,11 @@ import android.graphics.Paint
 import android.hardware.camera2.params.RggbChannelVector
 import android.media.Image
 import android.os.Build
+import com.example.camera.ai.NightSkyDenoiseEngine
 import com.example.camera.model.AspectRatioOption
 import com.example.camera.model.CameraFilter
 import com.example.camera.model.CameraLogProfile
+import com.example.camera.model.NightSkyDenoiseMode
 import com.example.camera.model.PhotoFormatOption
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -257,7 +259,8 @@ object ImageProcessingPipeline {
         underwaterBoost: Boolean = false,
         logProfile: CameraLogProfile = CameraLogProfile.NONE,
         useGpuAcceleration: Boolean = true,
-        applyRealisticHdrRollOff: Boolean = false
+        applyRealisticHdrRollOff: Boolean = false,
+        fullViewportRatio: Float = AspectRatioOption.RATIO_FULL.ratio
     ): ByteArray = withContext(Dispatchers.Default) {
         val safeDigitalZoom = digitalZoomScale.coerceIn(1.0f, 30.0f)
         val needsEdit = filter != CameraFilter.ORIGINAL ||
@@ -303,7 +306,7 @@ object ImageProcessingPipeline {
         }
 
         // Aspect ratio crop
-        val aspectCropped = cropToAspect(oriented, aspectRatio).also {
+        val aspectCropped = cropToAspect(oriented, aspectRatio, fullViewportRatio).also {
             if (it != oriented) oriented.recycle()
         }
 
@@ -515,11 +518,18 @@ object ImageProcessingPipeline {
         }
     }
 
-    private fun cropToAspect(src: Bitmap, option: AspectRatioOption): Bitmap {
-        if (option == AspectRatioOption.RATIO_4_3) return src
+    private fun cropToAspect(
+        src: Bitmap,
+        option: AspectRatioOption,
+        fullViewportRatio: Float = AspectRatioOption.RATIO_FULL.ratio
+    ): Bitmap {
         val w = src.width
         val h = src.height
-        val targetRatio = if (w >= h) option.ratio else 1f / option.ratio
+        val longRatio = when (option) {
+            AspectRatioOption.RATIO_FULL -> fullViewportRatio.coerceIn(1.33f, 2.5f)
+            else -> option.ratio
+        }
+        val targetRatio = if (w >= h) longRatio else 1f / longRatio
         val currentRatio = w.toFloat() / h.toFloat()
         return if (abs(currentRatio - targetRatio) < 0.02f) {
             src
@@ -699,60 +709,85 @@ object ImageProcessingPipeline {
     suspend fun mergeHdrFrames(
         frameBytesList: List<ByteArray>,
         nightBoost: Boolean = false,
-        realisticHdrFusion: Boolean = true
+        realisticHdrFusion: Boolean = true,
+        nightSkyDenoiseMode: NightSkyDenoiseMode = NightSkyDenoiseMode.AUTO
     ): ByteArray? =
         withContext(Dispatchers.Default) {
             if (frameBytesList.isEmpty()) return@withContext null
             if (frameBytesList.size == 1) return@withContext frameBytesList.first()
 
-            val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            BitmapFactory.decodeByteArray(frameBytesList.first(), 0, frameBytesList.first().size, boundsOpts)
-            val maxDim = maxOf(boundsOpts.outWidth, boundsOpts.outHeight)
-            var sampleSize = 1
-            while (maxDim / sampleSize > 2048) {
-                sampleSize *= 2
-            }
-
-            val decodeOpts = BitmapFactory.Options().apply {
-                inSampleSize = sampleSize
-                inPreferredConfig = Bitmap.Config.ARGB_8888
-            }
-
-            val bitmaps = frameBytesList.mapNotNull { bytes ->
-                BitmapFactory.decodeByteArray(bytes, 0, bytes.size, decodeOpts)
-            }
-            if (bitmaps.isEmpty()) return@withContext frameBytesList.first()
-            if (bitmaps.size == 1) {
-                val out = ByteArrayOutputStream()
-                bitmaps.first().compress(Bitmap.CompressFormat.JPEG, 95, out)
-                bitmaps.first().recycle()
-                return@withContext out.toByteArray()
-            }
-
-            val width = bitmaps.first().width
-            val height = bitmaps.first().height
-            val compatibleBitmaps = bitmaps.filter { it.width == width && it.height == height }
-            val framePixels = Array(compatibleBitmaps.size) { idx ->
-                IntArray(width * height).also { buf ->
-                    compatibleBitmaps[idx].getPixels(buf, 0, width, 0, 0, width, height)
+            if (nightBoost && nightSkyDenoiseMode != NightSkyDenoiseMode.OFF) {
+                val starPreservedMerge = NightSkyDenoiseEngine.mergeMultiFrameNightSkyBytes(
+                    frameBytesList = frameBytesList,
+                    nightSkyMode = nightSkyDenoiseMode
+                )
+                if (starPreservedMerge != null) {
+                    return@withContext starPreservedMerge
                 }
             }
-            compatibleBitmaps.forEach { it.recycle() }
 
-            val mergedPixels = fuseHdrPixelFrames(
-                framePixels = framePixels,
-                width = width,
-                height = height,
-                nightBoost = nightBoost,
-                realisticMultiScale = realisticHdrFusion
-            )
+            try {
+                val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeByteArray(frameBytesList.first(), 0, frameBytesList.first().size, boundsOpts)
+                val maxDim = maxOf(boundsOpts.outWidth, boundsOpts.outHeight)
+                val maxMem = Runtime.getRuntime().maxMemory()
+                val maxEdgeLimit = if (maxMem in 1L..268_435_456L) 1440 else 1920
+                var sampleSize = 1
+                while (maxDim / sampleSize > maxEdgeLimit) {
+                    sampleSize *= 2
+                }
 
-            val mergedBitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
-            mergedBitmap.setPixels(mergedPixels, 0, width, 0, 0, width, height)
-            val output = ByteArrayOutputStream()
-            mergedBitmap.compress(Bitmap.CompressFormat.JPEG, 95, output)
-            mergedBitmap.recycle()
-            output.toByteArray()
+                val decodeOpts = BitmapFactory.Options().apply {
+                    inSampleSize = sampleSize
+                    inPreferredConfig = Bitmap.Config.ARGB_8888
+                }
+
+                var width = 0
+                var height = 0
+                val framePixelsList = ArrayList<IntArray>(frameBytesList.size)
+                for (bytes in frameBytesList) {
+                    val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, decodeOpts) ?: continue
+                    try {
+                        if (width == 0) {
+                            width = bmp.width
+                            height = bmp.height
+                        }
+                        if (bmp.width == width && bmp.height == height) {
+                            val buf = IntArray(width * height)
+                            bmp.getPixels(buf, 0, width, 0, 0, width, height)
+                            framePixelsList.add(buf)
+                        }
+                    } finally {
+                        if (!bmp.isRecycled) bmp.recycle()
+                    }
+                }
+
+                if (framePixelsList.isEmpty()) return@withContext frameBytesList.first()
+                if (framePixelsList.size == 1) return@withContext frameBytesList.first()
+
+                val framePixels = framePixelsList.toTypedArray()
+                framePixelsList.clear()
+
+                val mergedPixels = fuseHdrPixelFrames(
+                    framePixels = framePixels,
+                    width = width,
+                    height = height,
+                    nightBoost = nightBoost,
+                    realisticMultiScale = realisticHdrFusion
+                )
+
+                val mergedBitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+                try {
+                    mergedBitmap.setPixels(mergedPixels, 0, width, 0, 0, width, height)
+                    val output = ByteArrayOutputStream()
+                    mergedBitmap.compress(Bitmap.CompressFormat.JPEG, 95, output)
+                    output.toByteArray()
+                } finally {
+                    if (!mergedBitmap.isRecycled) mergedBitmap.recycle()
+                }
+            } catch (_: OutOfMemoryError) {
+                frameBytesList.first()
+            }
         }
 
     /**
@@ -891,11 +926,19 @@ object ImageProcessingPipeline {
             }
         }
 
-        // Build 4-level Gaussian/Laplacian pyramid fusion per RGB channel
+        // Release intermediate luma planes before allocating Laplacian pyramid buffers
+        for (f in 0 until count) {
+            lumas[f] = FloatArray(0)
+        }
+
+        // Build 4-level Gaussian/Laplacian pyramid fusion per RGB channel, releasing each plane after use
         val numLevels = 4
         val outR = fuseChannelPyramid(framesR, weights, width, height, numLevels)
+        for (f in 0 until count) framesR[f] = FloatArray(0)
         val outG = fuseChannelPyramid(framesG, weights, width, height, numLevels)
+        for (f in 0 until count) framesG[f] = FloatArray(0)
         val outB = fuseChannelPyramid(framesB, weights, width, height, numLevels)
+        for (f in 0 until count) framesB[f] = FloatArray(0)
 
         // Realistic computational Smart-HDR tone finishing:
         // preserve natural skin & midtones, recover deep shadows cleanly without washing black floor,

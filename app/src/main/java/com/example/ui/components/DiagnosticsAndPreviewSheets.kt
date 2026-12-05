@@ -299,6 +299,11 @@ fun QuickPreviewSheet(
             val activeItem = if (pickedExternalUri == null) selectedItem else null
             val beforeOriginalUri = activeItem?.pairedOriginalUri
             val hasBeforeAfter = beforeOriginalUri != null
+            val afterAiLabel = if (activeItem?.aiEnhancementSummary?.contains("Night Sky", ignoreCase = true) == true) {
+                "NIGHT SKY AI"
+            } else {
+                "HONOR AI"
+            }
             val showingOriginalNow = hasBeforeAfter && (showBeforeOriginal || isHoldingCompare)
             val previewUri = when {
                 pickedExternalUri != null -> pickedExternalUri
@@ -358,7 +363,7 @@ fun QuickPreviewSheet(
                         )
                         if (hasBeforeAfter) {
                             Text(
-                                text = if (showingOriginalNow) "BEFORE · ORIGINAL" else "AFTER · HONOR AI",
+                                text = if (showingOriginalNow) "BEFORE · ORIGINAL" else "AFTER · $afterAiLabel",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = if (showingOriginalNow) CrispOffWhite else StudioAmber,
                                 fontWeight = FontWeight.Bold,
@@ -429,7 +434,7 @@ fun QuickPreviewSheet(
                                 .testTag("preview_toggle_after")
                         ) {
                             Text(
-                                text = "After · HONOR AI",
+                                text = "After · $afterAiLabel",
                                 style = MaterialTheme.typography.labelMedium,
                                 color = if (!showBeforeOriginal) ObsidianCanvas else CrispOffWhite,
                                 fontWeight = if (!showBeforeOriginal) FontWeight.SemiBold else FontWeight.Normal

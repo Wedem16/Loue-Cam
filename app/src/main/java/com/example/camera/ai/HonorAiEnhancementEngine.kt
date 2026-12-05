@@ -70,7 +70,9 @@ object HonorAiEnhancementEngine {
     ): Result<HonorEnhancementResult> = withContext(Dispatchers.Default) {
         runCatching {
             val startMs = SystemClock.elapsedRealtime()
-            val workingInput = constrainMaxEdge(sourceBitmap, MAX_WORKING_EDGE_PX)
+            val maxMem = Runtime.getRuntime().maxMemory()
+            val safeMaxEdge = if (maxMem in 1L..268_435_456L) 1600 else MAX_WORKING_EDGE_PX
+            val workingInput = constrainMaxEdge(sourceBitmap, safeMaxEdge)
 
             ensureSessionsLoaded(context.applicationContext)
 

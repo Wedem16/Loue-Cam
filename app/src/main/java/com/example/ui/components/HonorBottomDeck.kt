@@ -459,40 +459,6 @@ fun HonorBottomDeck(
             }
         }
 
-        if (uiState.isRecording) {
-            Text(
-                text = "REC ${formatTimerMs(uiState.recordingElapsedMs)}",
-                style = MaterialTheme.typography.labelLarge,
-                color = RecordCrimson,
-                modifier = Modifier
-                    .padding(bottom = 4.dp)
-                    .testTag("rec_timer_label")
-            )
-        } else if (uiState.longExposureRemainingSec > 0) {
-            Text(
-                text = "EXPOSING ${uiState.longExposureRemainingSec}s / ${uiState.longExposureTotalSec}s · TAP TO SAVE",
-                style = MaterialTheme.typography.labelLarge,
-                color = StudioAmber,
-                modifier = Modifier
-                    .padding(bottom = 4.dp)
-                    .testTag("long_exposure_timer_label")
-            )
-        } else if (uiState.burstCount > 0) {
-            Text(
-                text = "BURST ×${uiState.burstCount}",
-                style = MaterialTheme.typography.labelLarge,
-                color = StudioAmber,
-                modifier = Modifier.padding(bottom = 4.dp)
-            )
-        } else if (uiState.panoramaFrameCount > 0) {
-            Text(
-                text = "PANORAMA ${uiState.panoramaFrameCount}/4",
-                style = MaterialTheme.typography.labelLarge,
-                color = StudioAmber,
-                modifier = Modifier.padding(bottom = 4.dp)
-            )
-        }
-
         // Bottom Shutter Row (hidden when 3x3 MORE grid is open, matching Screenshot 1)
         if (!isMoreGrid) {
             Row(
@@ -672,9 +638,3 @@ fun DraggableFloatingShutter(
     }
 }
 
-private fun formatTimerMs(ms: Long): String {
-    val totalSec = ms / 1000L
-    val m = totalSec / 60L
-    val s = totalSec % 60L
-    return String.format(Locale.US, "%02d:%02d", m, s)
-}

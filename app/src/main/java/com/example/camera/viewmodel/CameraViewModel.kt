@@ -10,6 +10,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.ai.GeminiPhotoEnhancer
 import com.example.camera.ai.HonorAiEnhancementEngine
+import com.example.camera.ai.NightSkyDenoiseEngine
 import com.example.camera.engine.Camera2Engine
 import com.example.camera.engine.CameraEngineCallbacks
 import com.example.camera.model.AspectRatioOption
@@ -28,6 +29,7 @@ import com.example.camera.model.LensFacing
 import com.example.camera.model.MediaKind
 import com.example.camera.model.MeteringMode
 import com.example.camera.model.MoreSubMode
+import com.example.camera.model.NightSkyDenoiseMode
 import com.example.camera.model.PhotoFormatOption
 import com.example.camera.model.ProControlsState
 import com.example.camera.model.ProFormatOption
@@ -112,13 +114,19 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             }
             postTransientStatus("Saved ${item.kind.badge}: ${item.fileName}")
 
+            val nightModePref = _uiState.value.settings.nightSkyDenoiseMode
+            val isNightCapture = item.kind == MediaKind.NIGHT ||
+                _uiState.value.activeMode == CameraMode.NIGHT
             val shouldAutoEnhance = !item.isVideo &&
-                _uiState.value.isAiEnhanceEnabled &&
                 item.kind !in listOf(
                     MediaKind.AI_EDIT,
                     MediaKind.BURST,
                     MediaKind.RAW_DNG,
                     MediaKind.PANORAMA
+                ) && (
+                    _uiState.value.isAiEnhanceEnabled ||
+                        nightModePref == NightSkyDenoiseMode.ON ||
+                        (nightModePref == NightSkyDenoiseMode.AUTO && isNightCapture)
                 )
             if (shouldAutoEnhance) {
                 autoEnhanceCapturedPhoto(item)
@@ -300,6 +308,10 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
     fun onSurfaceTextureDestroyed() {
         engine.detachSurfaceTexture()
+    }
+
+    fun updateFullViewportRatio(ratio: Float) {
+        engine.updateFullViewportRatio(ratio)
     }
 
     private fun openActiveCamera() {
@@ -639,7 +651,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         val targetZoom = newZoom.coerceIn(0.7f, 30.0f)
         val rearCams = state.probedCameras.filter { it.facing == LensFacing.REAR }
 
-        if (targetZoom < 0.95f && cam.zoomRatioRange.start >= 0.95f) {
+        if (!state.isRecording && targetZoom < 0.95f && cam.zoomRatioRange.start >= 0.95f) {
             val ultrawide = rearCams.firstOrNull { c ->
                 c.cameraId != cam.cameraId && (
                     c.zoomRatioRange.start < 0.95f ||
@@ -660,7 +672,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 openActiveCamera()
                 return
             }
-        } else if (targetZoom >= 0.99f && cam.zoomBadge == "0.7" && cam.zoomRatioRange.endInclusive < 2.0f) {
+        } else if (!state.isRecording && targetZoom >= 0.99f && cam.zoomBadge == "0.7" && cam.zoomRatioRange.endInclusive < 2.0f) {
             val mainRear = rearCams.firstOrNull { it.zoomBadge == "1x" }
                 ?: rearCams.firstOrNull { it.cameraId != cam.cameraId }
             if (mainRear != null) {
@@ -752,6 +764,17 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         val currentIdx = available.indexOf(_uiState.value.settings.photoFormat).coerceAtLeast(0)
         val next = available[(currentIdx + 1) % available.size]
         setPhotoFormat(next)
+    }
+
+    fun setNightSkyDenoiseMode(mode: NightSkyDenoiseMode) {
+        updateSettings { it.copy(nightSkyDenoiseMode = mode) }
+        postTransientStatus("AI Night Sky Denoise: ${mode.label}")
+    }
+
+    fun cycleNightSkyDenoiseMode() {
+        val modes = NightSkyDenoiseMode.entries
+        val next = modes[(_uiState.value.settings.nightSkyDenoiseMode.ordinal + 1) % modes.size]
+        setNightSkyDenoiseMode(next)
     }
 
     fun setVideoResolutionAndFps(res: VideoResolutionOption, fps: VideoFpsOption) {
@@ -990,6 +1013,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 sourceUri = originalItem.uri,
                 originalItem = originalItem,
                 deleteOriginalIfSettingOff = true,
+                runHonorAiIfNotNight = _uiState.value.isAiEnhanceEnabled,
                 onComplete = {}
             )
         }
@@ -1005,6 +1029,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 sourceUri = sourceUri,
                 originalItem = existing,
                 deleteOriginalIfSettingOff = false,
+                runHonorAiIfNotNight = true,
                 onComplete = onComplete
             )
         }
@@ -1014,9 +1039,10 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         sourceUri: Uri,
         originalItem: CapturedMediaItem?,
         deleteOriginalIfSettingOff: Boolean,
+        runHonorAiIfNotNight: Boolean,
         onComplete: (CapturedMediaItem?) -> Unit
     ) {
-        _uiState.update { it.copy(processingBannerText = "HONOR AI Engine Enhancing (Offline ONNX)...") }
+        _uiState.update { it.copy(processingBannerText = "AI Imaging Engine Analyzing Scene...") }
 
         val sourceBitmap = GeminiPhotoEnhancer.decodeScaledOrientedBitmap(
             context = getApplication(),
@@ -1025,12 +1051,101 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         )
         if (sourceBitmap == null) {
             _uiState.update { it.copy(processingBannerText = null) }
-            postTransientStatus("HONOR AI Enhance skipped (unsupported source format)")
+            postTransientStatus("AI Enhance skipped (unsupported source format)")
             onComplete(null)
             return
         }
 
         val stateBefore = _uiState.value
+        val nightModePref = stateBefore.settings.nightSkyDenoiseMode
+        val isNightCapture = originalItem?.kind == MediaKind.NIGHT ||
+            stateBefore.activeMode == CameraMode.NIGHT
+
+        if (nightModePref != NightSkyDenoiseMode.OFF) {
+            _uiState.update { it.copy(processingBannerText = "AI Night Sky Denoise (Preserving Stars)...") }
+            val nightResult = NightSkyDenoiseEngine.denoiseNightSkyBitmap(
+                context = getApplication(),
+                sourceBitmap = sourceBitmap,
+                mode = nightModePref,
+                isNightModeCapture = isNightCapture
+            )
+            val nightRes = nightResult.getOrNull()
+            if (nightRes != null && nightRes.wasApplied) {
+                if (!sourceBitmap.isRecycled && nightRes.bitmap !== sourceBitmap) {
+                    sourceBitmap.recycle()
+                }
+                val stateSnapshot = _uiState.value
+                val outputFormat = when (stateSnapshot.settings.photoFormat) {
+                    PhotoFormatOption.RAW_DNG,
+                    PhotoFormatOption.RAW_PLUS_JPEG -> PhotoFormatOption.JPEG_MAX
+                    else -> stateSnapshot.settings.photoFormat
+                }
+                val (bytes, mimeType, ext) = GeminiPhotoEnhancer.encodeBitmap(nightRes.bitmap, outputFormat)
+                val widthOut = nightRes.bitmap.width
+                val heightOut = nightRes.bitmap.height
+                if (!nightRes.bitmap.isRecycled) nightRes.bitmap.recycle()
+
+                val location = if (stateSnapshot.settings.locationTagEnabled && stateSnapshot.hasLocationPermission) {
+                    withContext(Dispatchers.IO) { storage.getLastKnownCoarseLocation() }
+                } else {
+                    null
+                }
+                val saved = storage.savePhotoBytes(
+                    bytes = bytes,
+                    mimeType = mimeType,
+                    extension = ext,
+                    prefix = "OPTIC600_NIGHT_AI",
+                    location = location
+                )
+                if (saved != null) {
+                    val (uri, fileName) = saved
+                    val keepOriginal = !deleteOriginalIfSettingOff || _uiState.value.settings.keepOriginalWithAi
+                    if (!keepOriginal && originalItem != null) {
+                        storage.deleteMediaUri(originalItem.uri)
+                    }
+                    val aiItem = CapturedMediaItem(
+                        uri = uri,
+                        fileName = fileName,
+                        kind = MediaKind.AI_EDIT,
+                        timestampMs = System.currentTimeMillis(),
+                        metadataSummary = "${widthOut}×${heightOut} · Night Sky AI · ${nightRes.starsPreservedCount} stars · ${ext.uppercase()}",
+                        isVideo = false,
+                        pairedOriginalUri = if (keepOriginal) (originalItem?.pairedOriginalUri ?: sourceUri) else null,
+                        aiEnhancementSummary = nightRes.summary
+                    )
+                    _uiState.update { state ->
+                        val baseHistory = if (keepOriginal || originalItem == null) {
+                            state.capturedHistory
+                        } else {
+                            state.capturedHistory.filterNot { it.uri == originalItem.uri }
+                        }
+                        state.copy(
+                            latestMedia = aiItem,
+                            capturedHistory = (listOf(aiItem) + baseHistory).take(24),
+                            processingBannerText = null
+                        )
+                    }
+                    postTransientStatus(
+                        "Night Sky Denoised · ${nightRes.starsPreservedCount} stars kept (${nightRes.processingTimeMs}ms)"
+                    )
+                    onComplete(aiItem)
+                } else {
+                    _uiState.update { it.copy(processingBannerText = null) }
+                    postTransientStatus("Night Sky save failed — preserved original photo")
+                    onComplete(null)
+                }
+                return
+            }
+        }
+
+        if (!runHonorAiIfNotNight) {
+            if (!sourceBitmap.isRecycled) sourceBitmap.recycle()
+            _uiState.update { it.copy(processingBannerText = null) }
+            onComplete(null)
+            return
+        }
+
+        _uiState.update { it.copy(processingBannerText = "HONOR AI Engine Enhancing (Offline ONNX)...") }
         val hwMax = stateBefore.activeCamera?.zoomRatioRange?.endInclusive ?: 1f
         val digitalZoom = if (stateBefore.zoomRatio > hwMax) stateBefore.zoomRatio / hwMax else 1f
         val result = HonorAiEnhancementEngine.enhancePhoto(
@@ -1298,6 +1413,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             .putBoolean("realistic_hdr", s.realisticHdrFusion)
             .putBoolean("recommend_filters", s.recommendFilters)
             .putBoolean("auto_ai_enhance", s.autoAiEnhance)
+            .putString("night_sky_denoise", s.nightSkyDenoiseMode.name)
             .putBoolean("keep_orig_ai", s.keepOriginalWithAi)
             .putString("vid_res", s.videoResolution.name)
             .putString("vid_fps", s.videoFps.name)
@@ -1348,6 +1464,9 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             realisticHdrFusion = prefs.getBoolean("realistic_hdr", true),
             recommendFilters = prefs.getBoolean("recommend_filters", true),
             autoAiEnhance = prefs.getBoolean("auto_ai_enhance", true),
+            nightSkyDenoiseMode = runCatching {
+                NightSkyDenoiseMode.valueOf(prefs.getString("night_sky_denoise", NightSkyDenoiseMode.AUTO.name)!!)
+            }.getOrDefault(NightSkyDenoiseMode.AUTO),
             keepOriginalWithAi = prefs.getBoolean("keep_orig_ai", true),
             videoResolution = runCatching {
                 VideoResolutionOption.valueOf(prefs.getString("vid_res", VideoResolutionOption.UHD_4K.name)!!)

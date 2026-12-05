@@ -60,6 +60,12 @@ enum class AspectRatioOption(val label: String, val ratio: Float) {
     RATIO_FULL("Full", 20f / 9f)
 }
 
+enum class NightSkyDenoiseMode(val label: String, val description: String) {
+    AUTO("Auto", "Automatically cleans high-ISO sky noise & hot pixels in Night Mode or starry dark skies"),
+    ON("On", "Always apply star-preserving AI sky denoising on low-light & night captures"),
+    OFF("Off", "Keep raw sensor grain & dark sky pixels unprocessed")
+}
+
 enum class VideoResolutionOption(val label: String, val shortLabel: String, val width: Int, val height: Int) {
     UHD_4K("4K UHD (3840×2160)", "4K", 3840, 2160),
     FHD_1080("1080p FHD (1920×1080)", "1080P", 1920, 1080),
@@ -465,6 +471,7 @@ data class CameraSettingsState(
     val realisticHdrFusion: Boolean = true,
     val recommendFilters: Boolean = true,
     val autoAiEnhance: Boolean = true,
+    val nightSkyDenoiseMode: NightSkyDenoiseMode = NightSkyDenoiseMode.AUTO,
     val keepOriginalWithAi: Boolean = true,
     // Video
     val videoResolution: VideoResolutionOption = VideoResolutionOption.UHD_4K,

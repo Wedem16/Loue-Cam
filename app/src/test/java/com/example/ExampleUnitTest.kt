@@ -406,5 +406,143 @@ class ExampleUnitTest {
     assertTrue(settings.gpuAccelerationEnabled)
     assertTrue(settings.sustainedPerformanceEnabled)
     assertTrue(settings.realisticHdrFusion)
+    assertEquals(com.example.camera.model.NightSkyDenoiseMode.AUTO, settings.nightSkyDenoiseMode)
+    assertEquals(3, com.example.camera.model.NightSkyDenoiseMode.entries.size)
+  }
+
+  @Test
+  fun `ai night sky denoise cleans random white dots and sky noise while preserving genuine stars and dark sky`() {
+    val w = 48
+    val h = 48
+    val pixels = IntArray(w * h)
+
+    fun argb(r: Int, g: Int, b: Int): Int {
+      return (0xFF shl 24) or ((r.coerceIn(0, 255)) shl 16) or ((g.coerceIn(0, 255)) shl 8) or b.coerceIn(0, 255)
+    }
+
+    fun luma(px: Int): Float {
+      val r = ((px ushr 16) and 0xFF) / 255f
+      val g = ((px ushr 8) and 0xFF) / 255f
+      val b = (px and 0xFF) / 255f
+      return 0.2126f * r + 0.7152f * g + 0.0722f * b
+    }
+
+    // Seed noisy dark-blue / black night sky background (0.03..0.09 luma)
+    var rng = 1337L
+    for (y in 0 until h) {
+      for (x in 0 until w) {
+        rng = (rng * 1103515245L + 12345L) and 0x7fffffffL
+        val n1 = ((rng % 19).toInt()) - 9
+        rng = (rng * 1103515245L + 12345L) and 0x7fffffffL
+        val n2 = ((rng % 17).toInt()) - 8
+        val r = 9 + n1
+        val g = 11 + (n1 + n2) / 2
+        val b = 20 + n2
+        pixels[y * w + x] = argb(r, g, b)
+      }
+    }
+
+    // 3 genuine multi-pixel optical PSF stars (soft 3x3 shoulder)
+    val starCenters = listOf(10 to 10, 24 to 14, 15 to 26)
+    for ((sx, sy) in starCenters) {
+      for (dy in -2..2) {
+        for (dx in -2..2) {
+          val dist2 = (dx * dx + dy * dy).toFloat()
+          val gain = kotlin.math.exp(-dist2 / (2f * 0.95f * 0.95f)) * 225f
+          val idx = (sy + dy) * w + (sx + dx)
+          val cur = pixels[idx]
+          val r = ((cur ushr 16) and 0xFF) + gain.toInt()
+          val g = ((cur ushr 8) and 0xFF) + (gain * 0.98f).toInt()
+          val b = (cur and 0xFF) + (gain * 0.94f).toInt()
+          pixels[idx] = argb(r, g, b)
+        }
+      }
+    }
+
+    // 5 isolated single-pixel hot white / magenta / cyan dots (no optical PSF neighbors)
+    val hotPixels = listOf(
+      Triple(8, 30, argb(245, 245, 245)),
+      Triple(20, 6, argb(255, 255, 255)),
+      Triple(32, 22, argb(255, 22, 240)),
+      Triple(12, 38, argb(20, 250, 255)),
+      Triple(28, 36, argb(240, 240, 240))
+    )
+    for ((hx, hy, col) in hotPixels) {
+      pixels[hy * w + hx] = col
+    }
+
+    val analysis = com.example.camera.ai.NightSkyDenoiseEngine.analyzeNightSkyScene(pixels, w, h)
+    assertTrue("Night sky scene should be detected", analysis.isNightSkyScene)
+
+    val result = com.example.camera.ai.NightSkyDenoiseEngine.processNightSkyPixels(
+      pixels = pixels,
+      width = w,
+      height = h,
+      neuralReferencePixels = null,
+      rawNoiseProfile = null,
+      aggressiveSkyClean = true
+    )
+
+    assertTrue("Should preserve all 3 genuine stars (got ${result.starsPreservedCount})", result.starsPreservedCount >= 3)
+    assertTrue("Should repair isolated hot/white pixels (got ${result.hotPixelsRepairedCount})", result.hotPixelsRepairedCount >= 4)
+    assertTrue("Should meaningfully reduce sky roughness (${result.noiseReductionPercent}%)", result.noiseReductionPercent > 15)
+
+    // Genuine stars retain brightness and coordinates without being erased
+    for ((sx, sy) in starCenters) {
+      val origLum = luma(pixels[sy * w + sx])
+      val outLum = luma(result.outputPixels[sy * w + sx])
+      assertTrue("Star at ($sx,$sy) dropped too much: orig=$origLum, out=$outLum", outLum >= origLum * 0.80f)
+    }
+
+    // Isolated hot pixels are strongly attenuated down toward surrounding sky
+    for ((hx, hy, _) in hotPixels) {
+      val outLum = luma(result.outputPixels[hy * w + hx])
+      assertTrue("Hot pixel at ($hx,$hy) was not cleaned: outLum=$outLum", outLum < 0.25f)
+    }
+
+    // Empty dark bottom-right quadrant keeps dark sky and gains ZERO fake stars
+    val emptyLumas = ArrayList<Float>()
+    for (y in 34 until 44) {
+      for (x in 34 until 44) {
+        val ly = luma(result.outputPixels[y * w + x])
+        emptyLumas.add(ly)
+        assertTrue("No fake star should appear in empty sky at ($x,$y): $ly", ly < 0.25f)
+      }
+    }
+    emptyLumas.sort()
+    val medianEmptySky = emptyLumas[emptyLumas.size / 2]
+    assertTrue("Dark sky should remain naturally dark (median=$medianEmptySky)", medianEmptySky < 0.12f)
+  }
+
+  @Test
+  fun `ai night sky denoise skips bright daylight scenes and fuses multi-frame transient noise`() {
+    val w = 32
+    val h = 32
+    fun argb(r: Int, g: Int, b: Int): Int =
+      (0xFF shl 24) or ((r.coerceIn(0, 255)) shl 16) or ((g.coerceIn(0, 255)) shl 8) or b.coerceIn(0, 255)
+
+    // Bright daylight image should NOT trigger auto night-sky denoising
+    val daylight = IntArray(w * h) { argb(165, 175, 185) }
+    val dayAnalysis = com.example.camera.ai.NightSkyDenoiseEngine.analyzeNightSkyScene(daylight, w, h)
+    assertFalse("Bright scene must not trigger night sky mode", dayAnalysis.isNightSkyScene)
+
+    // Multi-frame temporal fusion: persistent star in all 3 frames survives; 1-frame white noise spike is suppressed
+    val frames = Array(3) { IntArray(w * h) { argb(8, 10, 18) } }
+    for (f in 0 until 3) {
+      for (dy in -1..1) {
+        for (dx in -1..1) {
+          val v = if (dx == 0 && dy == 0) 225 else 95
+          frames[f][(10 + dy) * w + (10 + dx)] = argb(v, v, v)
+        }
+      }
+    }
+    // Single-frame transient white sensor spike only in frame 1 at (22, 22)
+    frames[1][22 * w + 22] = argb(255, 255, 255)
+
+    val merged = com.example.camera.ai.NightSkyDenoiseEngine.mergeMultiFrameNightPixels(frames, w, h)
+    val starR = (merged[10 * w + 10] ushr 16) and 0xFF
+    val spikeR = (merged[22 * w + 22] ushr 16) and 0xFF
+    assertTrue("Persistent multi-frame star should be preserved (R=$starR)", starR > 200)
+    assertTrue("Single-frame white noise spike should be suppressed (R=$spikeR)", spikeR < 30)
   }
 }

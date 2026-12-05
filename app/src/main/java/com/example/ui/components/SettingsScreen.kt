@@ -38,6 +38,7 @@ import androidx.compose.material.icons.outlined.HighQuality
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.LocationOn
 import androidx.compose.material.icons.outlined.Movie
+import androidx.compose.material.icons.outlined.NightsStay
 import androidx.compose.material.icons.outlined.PhotoCamera
 import androidx.compose.material.icons.outlined.PhotoSizeSelectActual
 import androidx.compose.material.icons.outlined.ScreenLockPortrait
@@ -81,6 +82,7 @@ import com.example.camera.model.CameraLogProfile
 import com.example.camera.model.CameraSettingsState
 import com.example.camera.model.CameraUiState
 import com.example.camera.model.GridOverlayType
+import com.example.camera.model.NightSkyDenoiseMode
 import com.example.camera.model.PhotoFormatOption
 import com.example.camera.model.VideoBitrateOption
 import com.example.camera.model.VideoFormatOption
@@ -103,6 +105,7 @@ private enum class SettingsPickerDialog {
     PHOTO_ASPECT,
     PHOTO_FORMAT,
     FOCAL_LENGTH,
+    NIGHT_SKY_DENOISE,
     VIDEO_SPECS,
     VIDEO_FORMAT,
     VIDEO_BITRATE,
@@ -120,6 +123,7 @@ fun SettingsScreen(
     onUpdateSettings: ((CameraSettingsState) -> CameraSettingsState) -> Unit,
     onSetPhotoFormat: (PhotoFormatOption) -> Unit,
     onToggleAutoAiEnhance: () -> Unit,
+    onSetNightSkyDenoise: (NightSkyDenoiseMode) -> Unit = {},
     onSetVideoResFps: (VideoResolutionOption, VideoFpsOption) -> Unit,
     onSetVideoFormat: (VideoFormatOption) -> Unit,
     onSetVideoBitrate: (VideoBitrateOption) -> Unit,
@@ -301,6 +305,15 @@ fun SettingsScreen(
                         checked = uiState.isAiEnhanceEnabled,
                         testTag = "setting_auto_ai_enhance",
                         onCheckedChange = { onToggleAutoAiEnhance() }
+                    )
+                    CardDivider()
+                    SettingsNavRow(
+                        icon = Icons.Outlined.NightsStay,
+                        title = "AI Night Sky Denoise",
+                        trailingValue = s.nightSkyDenoiseMode.label,
+                        subtitle = "Preserve real stars & clean random white/color noise in dark skies",
+                        testTag = "setting_night_sky_denoise",
+                        onClick = { activePicker = SettingsPickerDialog.NIGHT_SKY_DENOISE }
                     )
                     CardDivider()
                     SettingsSwitchRow(
@@ -682,6 +695,19 @@ fun SettingsScreen(
             options = listOf(23, 28, 35, 50).map { mm ->
                 Triple("${mm}mm", if (mm == 23) "Native 1x Sensor" else "Optical/Sensor Crop", s.focalLengthMm == mm) to {
                     onUpdateSettings { it.copy(focalLengthMm = mm) }
+                    activePicker = SettingsPickerDialog.NONE
+                }
+            },
+            onDismiss = { activePicker = SettingsPickerDialog.NONE }
+        )
+    }
+
+    if (activePicker == SettingsPickerDialog.NIGHT_SKY_DENOISE) {
+        SingleSelectSheet(
+            title = "AI Night Sky Denoise",
+            options = NightSkyDenoiseMode.entries.map { mode ->
+                Triple(mode.label, mode.description, s.nightSkyDenoiseMode == mode) to {
+                    onSetNightSkyDenoise(mode)
                     activePicker = SettingsPickerDialog.NONE
                 }
             },

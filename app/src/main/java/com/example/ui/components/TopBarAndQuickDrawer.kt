@@ -40,6 +40,7 @@ import androidx.compose.material.icons.outlined.KeyboardArrowDown
 import androidx.compose.material.icons.outlined.KeyboardArrowUp
 import androidx.compose.material.icons.outlined.Mic
 import androidx.compose.material.icons.outlined.MicOff
+import androidx.compose.material.icons.outlined.NightsStay
 import androidx.compose.material.icons.outlined.PhotoCamera
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.Timer
@@ -75,6 +76,7 @@ import com.example.camera.model.CameraUiState
 import com.example.camera.model.FlashMode
 import com.example.camera.model.GridOverlayType
 import com.example.camera.model.MoreSubMode
+import com.example.camera.model.NightSkyDenoiseMode
 import com.example.camera.model.PhotoFormatOption
 import com.example.camera.model.VideoBitrateOption
 import com.example.camera.model.VideoFormatOption
@@ -292,6 +294,21 @@ fun HonorTopBar(
                     ) {
                         LivePhotoRingIcon(active = uiState.isLivePhotoEnabled)
                     }
+                    if (uiState.activeMode == CameraMode.NIGHT &&
+                        uiState.settings.nightSkyDenoiseMode != NightSkyDenoiseMode.OFF
+                    ) {
+                        Text(
+                            text = "STAR AI",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (uiState.settings.nightSkyDenoiseMode == NightSkyDenoiseMode.ON) StudioAmber else TelemetryEmerald,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(Color(0x66222226))
+                                .padding(horizontal = 6.dp, vertical = 3.dp)
+                                .testTag("top_night_sky_ai_badge")
+                        )
+                    }
                 }
 
                 // Quick Control Drawer dots+chevron icon (matches Screenshots 2, 7, 8)
@@ -319,6 +336,7 @@ fun QuickControlsDrawerOverlay(
     onToggleFullRes: () -> Unit,
     onCyclePhotoFormat: () -> Unit,
     onToggleAiEnhance: () -> Unit,
+    onCycleNightSkyDenoise: () -> Unit = {},
     onCycleTimer: () -> Unit,
     onOpenSettings: () -> Unit,
     onCollapse: () -> Unit,
@@ -610,7 +628,25 @@ fun QuickControlsDrawerOverlay(
                             )
                         }
 
-                        Spacer(modifier = Modifier.width(74.dp))
+                        val nightMode = uiState.settings.nightSkyDenoiseMode
+                        QuickTile(
+                            label = if (nightMode == NightSkyDenoiseMode.AUTO) "Night Sky" else "Night ${nightMode.label}",
+                            active = nightMode != NightSkyDenoiseMode.OFF,
+                            testTag = "qd_night_sky_denoise",
+                            onClick = onCycleNightSkyDenoise
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.NightsStay,
+                                contentDescription = "AI Night Sky Denoise (${nightMode.label})",
+                                tint = when (nightMode) {
+                                    NightSkyDenoiseMode.ON -> StudioAmber
+                                    NightSkyDenoiseMode.AUTO -> TelemetryEmerald
+                                    NightSkyDenoiseMode.OFF -> MutedSlate
+                                },
+                                modifier = Modifier.size(24.dp)
+                            )
+                        }
+
                         Spacer(modifier = Modifier.width(74.dp))
                     }
                 }

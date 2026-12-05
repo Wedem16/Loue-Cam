@@ -55,6 +55,7 @@ import com.example.camera.model.ProControlsState
 import com.example.camera.model.ProFormatOption
 import com.example.camera.model.VideoCaptureTelemetry
 import com.example.camera.model.VideoFormatOption
+import com.example.camera.ai.NightSkyDenoiseEngine
 import com.example.camera.processing.CameraLogEngine
 import com.example.camera.processing.ImageProcessingPipeline
 import com.example.camera.storage.MediaStoreRepository
@@ -100,6 +101,17 @@ class Camera2Engine(
     private val openCloseLock = Semaphore(1)
     private val actionSound = MediaActionSound()
     private val hwVideoRecorder = HardwareVideoRecorder()
+    @Volatile private var shutterSoundLoadedAtMs = 0L
+    @Volatile private var lastShutterSoundPlayedMs = 0L
+
+    init {
+        scope.launch(Dispatchers.IO) {
+            runCatching {
+                actionSound.load(MediaActionSound.SHUTTER_CLICK)
+                shutterSoundLoadedAtMs = SystemClock.elapsedRealtime()
+            }
+        }
+    }
 
     @Volatile private var cameraGeneration: Long = 0L
     @Volatile private var isOpeningCamera: Boolean = false
@@ -150,6 +162,7 @@ class Camera2Engine(
     private var settingsState: CameraSettingsState = CameraSettingsState()
     private var activeHighSpeedProfile: HighSpeedProfileConfig? = null
     private var displayRotation: Int = Surface.ROTATION_0
+    @Volatile private var fullViewportRatio: Float = AspectRatioOption.RATIO_FULL.ratio
 
     private val pendingRawResults = ConcurrentHashMap<Long, TotalCaptureResult>()
     private val pendingRawImages = ConcurrentHashMap<Long, Image>()
@@ -247,8 +260,6 @@ class Camera2Engine(
             settingsState.videoFps != settings.videoFps ||
             settingsState.videoFormat != settings.videoFormat ||
             settingsState.videoBitrate != settings.videoBitrate ||
-            settingsState.videoAspectRatio != settings.videoAspectRatio ||
-            settingsState.photoAspectRatio != settings.photoAspectRatio ||
             settingsState.muteAudioAndShutter != settings.muteAudioAndShutter ||
             settingsState.audioNoiseReduction != settings.audioNoiseReduction ||
             activeHighSpeedProfile?.id != highSpeedProfile?.id
@@ -300,6 +311,12 @@ class Camera2Engine(
         settingsState = settings
         displayRotation = rotation
         updateRepeatingPreviewParams()
+    }
+
+    fun updateFullViewportRatio(ratio: Float) {
+        if (ratio in 1.1f..2.6f) {
+            fullViewportRatio = ratio
+        }
     }
 
     private fun releaseOpenLockIfPending(flag: AtomicBoolean) {
@@ -1345,11 +1362,17 @@ class Camera2Engine(
     }
 
     private fun playShutterSoundIfAllowed() {
-        if (!settingsState.muteAudioAndShutter) {
-            try {
-                actionSound.play(MediaActionSound.SHUTTER_CLICK)
-            } catch (_: Exception) {
-            }
+        if (settingsState.muteAudioAndShutter) return
+        val loadedAt = shutterSoundLoadedAtMs
+        val now = SystemClock.elapsedRealtime()
+        // Wait until SoundPool finishes async load and debounce bursts to avoid wrong state: 2 errors
+        if (loadedAt <= 0L || now - loadedAt < 180L || now - lastShutterSoundPlayedMs < 220L) {
+            return
+        }
+        lastShutterSoundPlayedMs = now
+        try {
+            actionSound.play(MediaActionSound.SHUTTER_CLICK)
+        } catch (_: Exception) {
         }
     }
 
@@ -1470,10 +1493,11 @@ class Camera2Engine(
         val stepSize = info.exposureCompStep.coerceAtLeast(0.1f)
         val hdrUnderEv = ((-2.0f / stepSize).toInt()).coerceIn(evRange.lower, -1)
         val hdrOverEv = ((1.3f / stepSize).toInt()).coerceIn(1, evRange.upper)
-        val nightMidEv = ((1.0f / stepSize).toInt()).coerceIn(1, evRange.upper)
-        val nightBrightEv = ((2.0f / stepSize).toInt()).coerceIn(nightMidEv, evRange.upper)
+        val nightMidEv = ((0.7f / stepSize).toInt()).coerceIn(1, evRange.upper)
+        val nightBrightEv = ((1.3f / stepSize).toInt()).coerceIn(nightMidEv, evRange.upper)
         val brackets = if (kind == MediaKind.NIGHT) {
-            listOf(0, nightMidEv, nightBrightEv)
+            // Balanced 0 / +EV exposure protects natural dark night sky instead of blowing out brightness
+            listOf(0, 0, nightMidEv)
         } else {
             listOf(hdrUnderEv, 0, hdrOverEv)
         }
@@ -1493,9 +1517,10 @@ class Camera2Engine(
                 device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
                     addTarget(jReader.surface)
                     applyCommonRequestSettings(this, info, isVideo = false)
-                    // Fast ISP in burst avoids shutter lag & inter-frame handheld ghosting
+                    // Fast ISP & AWB lock in burst avoids shutter lag & inter-frame color flicker
                     set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_FAST)
                     set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_FAST)
+                    set(CaptureRequest.CONTROL_AWB_LOCK, true)
                     set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
                     set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, ev)
                     set(CaptureRequest.JPEG_ORIENTATION, computeJpegOrientation(info))
@@ -2165,7 +2190,8 @@ class Camera2Engine(
                 val merged = ImageProcessingPipeline.mergeHdrFrames(
                     framesToMerge,
                     nightBoost = mergeKind == MediaKind.NIGHT,
-                    realisticHdrFusion = settingsState.realisticHdrFusion
+                    realisticHdrFusion = settingsState.realisticHdrFusion,
+                    nightSkyDenoiseMode = settingsState.nightSkyDenoiseMode
                 )
                 callbacks.onProcessingBanner(null)
                 if (merged != null) {
@@ -2247,7 +2273,8 @@ class Camera2Engine(
                 underwaterBoost = underwater,
                 logProfile = activeLog,
                 useGpuAcceleration = settingsState.gpuAccelerationEnabled,
-                applyRealisticHdrRollOff = applyHdrRollOff
+                applyRealisticHdrRollOff = applyHdrRollOff,
+                fullViewportRatio = fullViewportRatio
             )
             val resolvedFmt = if (effectiveFmt == PhotoFormatOption.HEIC_HIGH_EFFICIENCY) {
                 PhotoFormatOption.WEBP_HIGH
@@ -2305,6 +2332,7 @@ class Camera2Engine(
         val orientation = computeJpegOrientation(info)
         scope.launch {
             try {
+                NightSkyDenoiseEngine.recordRawSensorNoiseSample(image, chars)
                 val saved = storage.saveRawDng(chars, result, image, orientation)
                 if (saved != null) {
                     callbacks.onMediaSaved(
@@ -2351,11 +2379,10 @@ class Camera2Engine(
     private fun chooseOptimalPreviewSize(info: CameraDeviceInfo, isVideo: Boolean): Size {
         val candidates = info.supportedPreviewSizes
         if (candidates.isEmpty()) return Size(1920, 1080)
-        val targetAspect = if (isVideo) {
-            settingsState.videoAspectRatio.ratio
-        } else {
-            settingsState.photoAspectRatio.ratio
-        }
+        // Lock preview buffer aspect ratio to the active capture output stream (4:3 photo / 16:9 video)
+        // so Camera2 HAL never snaps sensor FOV when recording starts or still capture fires.
+        val captureTarget = if (isVideo) resolveVideoOutputSize(info) else choosePhotoOutputSize(info)
+        val targetAspect = captureTarget.width.toFloat() / captureTarget.height.coerceAtLeast(1).toFloat()
         return candidates
             .filter { it.width <= 1920 && it.height <= 1440 }
             .minByOrNull { size ->

@@ -41,6 +41,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.CameraAlt
@@ -109,6 +110,7 @@ import com.example.ui.theme.CrispOffWhite
 import com.example.ui.theme.GraphiteSurface
 import com.example.ui.theme.MutedSlate
 import com.example.ui.theme.ObsidianCanvas
+import com.example.ui.theme.RecordCrimson
 import com.example.ui.theme.SettingsCardSurface
 import com.example.ui.theme.SlateBorder
 import com.example.ui.theme.StudioAmber
@@ -214,6 +216,7 @@ fun CameraScreen(
             onUpdateSettings = viewModel::updateSettings,
             onSetPhotoFormat = viewModel::setPhotoFormat,
             onToggleAutoAiEnhance = viewModel::toggleAiEnhance,
+            onSetNightSkyDenoise = viewModel::setNightSkyDenoiseMode,
             onSetVideoResFps = viewModel::setVideoResolutionAndFps,
             onSetVideoFormat = viewModel::setVideoFormat,
             onSetVideoBitrate = viewModel::setVideoBitrate,
@@ -607,6 +610,10 @@ private fun CameraViewfinderArea(
             }
 
             val availRatio = (availW.value / availH.value.coerceAtLeast(1f)).coerceIn(0.35f, 2.8f)
+            val normalizedLongRatio = if (availRatio >= 1f) availRatio else (1f / availRatio)
+            LaunchedEffect(normalizedLongRatio) {
+                viewModel.updateFullViewportRatio(normalizedLongRatio)
+            }
             val targetRatio = when (selectedRatioOption) {
                 AspectRatioOption.RATIO_4_3 -> if (isPortraitDisplay) 3f / 4f else 4f / 3f
                 AspectRatioOption.RATIO_16_9 -> if (isPortraitDisplay) 9f / 16f else 16f / 9f
@@ -703,9 +710,7 @@ private fun CameraViewfinderArea(
                             translationX = t.eisOffsetX * size.width
                             translationY = t.eisOffsetY * size.height
                             rotationZ = t.horizonCompensationDeg
-                            if (liveFilterEffect != null) {
-                                renderEffect = liveFilterEffect
-                            }
+                            renderEffect = liveFilterEffect
                         }
                         .testTag("camera_texture_view")
                 )
@@ -719,10 +724,11 @@ private fun CameraViewfinderArea(
                 }
 
                 if (uiState.isCapturing) {
+                    // Subtle perimeter pulse avoids dark scrim flicker over live camera frames
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
-                            .background(ObsidianCanvas.copy(alpha = 0.45f))
+                            .border(2.dp, CrispOffWhite.copy(alpha = 0.78f))
                     )
                 }
 
@@ -806,6 +812,58 @@ private fun CameraViewfinderArea(
             )
         }
 
+        // Floating REC / BURST / PANORAMA status pill (overlay prevents bottom deck resize flicker)
+        if (uiState.isRecording || uiState.burstCount > 0 || uiState.panoramaFrameCount > 0) {
+            val pillTopPad = if (uiState.activeMode == CameraMode.PRO) 60.dp else 12.dp
+            Row(
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(top = pillTopPad)
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(Color(0xC0141418))
+                    .border(
+                        1.dp,
+                        if (uiState.isRecording) RecordCrimson.copy(alpha = 0.85f) else StudioAmber.copy(alpha = 0.75f),
+                        RoundedCornerShape(14.dp)
+                    )
+                    .padding(horizontal = 12.dp, vertical = 5.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(7.dp)
+            ) {
+                if (uiState.isRecording) {
+                    val totalSec = uiState.recordingElapsedMs / 1000L
+                    val timeStr = String.format(java.util.Locale.US, "%02d:%02d", totalSec / 60L, totalSec % 60L)
+                    Box(
+                        modifier = Modifier
+                            .size(8.dp)
+                            .clip(CircleShape)
+                            .background(RecordCrimson)
+                    )
+                    Text(
+                        text = "REC $timeStr",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = CrispOffWhite,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.testTag("rec_timer_label")
+                    )
+                } else if (uiState.burstCount > 0) {
+                    Text(
+                        text = "BURST ×${uiState.burstCount}",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = StudioAmber,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                } else {
+                    Text(
+                        text = "PANORAMA ${uiState.panoramaFrameCount}/4",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = StudioAmber,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+            }
+        }
+
         // Active 30s Long Exposure Progress Pill
         if (uiState.longExposureRemainingSec > 0) {
             Text(
@@ -819,7 +877,7 @@ private fun CameraViewfinderArea(
                     .background(Color(0xC8141418))
                     .border(1.dp, StudioAmber, RoundedCornerShape(14.dp))
                     .padding(horizontal = 14.dp, vertical = 8.dp)
-                    .testTag("viewfinder_long_exposure_overlay")
+                    .testTag("long_exposure_timer_label")
             )
         }
 
@@ -898,6 +956,7 @@ private fun CameraViewfinderArea(
             onToggleFullRes = viewModel::toggleFullResolution,
             onCyclePhotoFormat = viewModel::cyclePhotoFormat,
             onToggleAiEnhance = viewModel::toggleAiEnhance,
+            onCycleNightSkyDenoise = viewModel::cycleNightSkyDenoiseMode,
             onCycleTimer = {
                 val cycle = listOf(0, 2, 5, 10)
                 val next = cycle[(cycle.indexOf(uiState.settings.timerSeconds) + 1) % cycle.size]
