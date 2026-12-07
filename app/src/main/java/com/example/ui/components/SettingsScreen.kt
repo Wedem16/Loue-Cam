@@ -132,6 +132,9 @@ fun SettingsScreen(
     onRequestLocationTag: () -> Unit,
     onOpenDiagnostics: () -> Unit,
     onRestoreDefaults: () -> Unit,
+    onSaveBackendUrl: (String) -> Boolean = { true },
+    onOpenCloudConsent: () -> Unit = {},
+    onRevokeCloudConsent: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     BackHandler(onBack = onBack)
@@ -139,6 +142,7 @@ fun SettingsScreen(
     val s = uiState.settings
     var activePicker by remember { mutableStateOf(SettingsPickerDialog.NONE) }
     var showAboutDialog by remember { mutableStateOf(false) }
+    var showBackendUrlDialog by remember { mutableStateOf(false) }
 
     Column(
         modifier = modifier
@@ -328,10 +332,57 @@ fun SettingsScreen(
                     SettingsSwitchRow(
                         icon = Icons.Outlined.AutoAwesome,
                         title = "Keep original photo with AI Enhance",
-                        subtitle = "Save unedited frame alongside enhanced capture.",
+                        subtitle = "Save unedited original separately in gallery alongside enhanced capture.",
                         checked = s.keepOriginalWithAi,
                         testTag = "setting_keep_original",
                         onCheckedChange = { v -> onUpdateSettings { it.copy(keepOriginalWithAi = v) } }
+                    )
+                    CardDivider()
+                    SettingsSwitchRow(
+                        icon = Icons.Outlined.AutoAwesome,
+                        title = "Cloud AI background queue (Gemini)",
+                        subtitle = "Enhances captures via Firebase AI Logic (Gemini API) or custom HTTPS backend when online; retries via WorkManager when offline.",
+                        checked = s.cloudAutoEnhanceEnabled,
+                        testTag = "setting_cloud_auto_enhance",
+                        onCheckedChange = { v ->
+                            if (v && !s.cloudAiConsentGranted) {
+                                onOpenCloudConsent()
+                            } else {
+                                onUpdateSettings { it.copy(cloudAutoEnhanceEnabled = v) }
+                            }
+                        }
+                    )
+                    CardDivider()
+                    SettingsNavRow(
+                        icon = Icons.Outlined.Tune,
+                        title = "Custom HTTPS AI backend (Optional)",
+                        trailingValue = if (com.example.camera.cloud.CloudBackendClient.isValidHttpsBackendUrl(s.backendBaseUrl)) {
+                            "Custom HTTPS"
+                        } else {
+                            "Gemini AI"
+                        },
+                        subtitle = s.backendBaseUrl.ifBlank { "Using Firebase AI Logic (Gemini API) by default; tap to override with a custom HTTPS server" },
+                        testTag = "setting_backend_url",
+                        onClick = { showBackendUrlDialog = true }
+                    )
+                    CardDivider()
+                    SettingsNavRow(
+                        icon = Icons.Outlined.Info,
+                        title = "Cloud AI upload consent & retention",
+                        trailingValue = if (s.cloudAiConsentGranted) "Allowed" else "Off / Local",
+                        subtitle = if (s.cloudAiConsentGranted) {
+                            "Tap to review policy or revoke upload consent"
+                        } else {
+                            "Tap to review HTTPS upload, retention & deletion rules"
+                        },
+                        testTag = "setting_cloud_consent",
+                        onClick = {
+                            if (s.cloudAiConsentGranted) {
+                                onRevokeCloudConsent()
+                            } else {
+                                onOpenCloudConsent()
+                            }
+                        }
                     )
                 }
             }
@@ -808,6 +859,14 @@ fun SettingsScreen(
                     Text("Close", color = StudioAmber)
                 }
             }
+        )
+    }
+
+    if (showBackendUrlDialog) {
+        BackendUrlConfigDialog(
+            initialUrl = s.backendBaseUrl,
+            onSave = onSaveBackendUrl,
+            onDismiss = { showBackendUrlDialog = false }
         )
     }
 }

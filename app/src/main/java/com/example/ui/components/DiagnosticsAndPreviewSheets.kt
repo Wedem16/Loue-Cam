@@ -76,6 +76,7 @@ import com.example.R
 import com.example.camera.model.CameraDeviceInfo
 import com.example.camera.model.CameraUiState
 import com.example.camera.model.CapturedMediaItem
+import com.example.camera.model.EnhancementStatus
 import com.example.camera.processing.MlKitProcessors
 import com.example.ui.theme.CrispOffWhite
 import com.example.ui.theme.DeepAmberContainer
@@ -225,6 +226,7 @@ fun HardwareDiagnosticsSheet(
 fun QuickPreviewSheet(
     uiState: CameraUiState,
     onEnhanceOffline: (Uri, (CapturedMediaItem?) -> Unit) -> Unit = { _, cb -> cb(null) },
+    onRetryCloudEnhancement: (String) -> Unit = {},
     onOpenAiEditor: (Uri?) -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -456,6 +458,50 @@ fun QuickPreviewSheet(
                     style = MaterialTheme.typography.labelSmall,
                     color = MutedSlate
                 )
+                val matchingJob = uiState.enhancementJobs.firstOrNull {
+                    it.originalUri == selectedItem!!.uri.toString() ||
+                        it.enhancedUri == selectedItem!!.uri.toString()
+                }
+                if (matchingJob != null) {
+                    val jobColor = when (matchingJob.status) {
+                        EnhancementStatus.ENHANCED -> TelemetryEmerald
+                        EnhancementStatus.PROCESSING -> StudioAmber
+                        EnhancementStatus.FAILED -> com.example.ui.theme.RecordCrimson
+                        EnhancementStatus.QUEUED -> MutedSlate
+                    }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(GraphiteSurface)
+                            .border(1.dp, jobColor.copy(alpha = 0.5f), RoundedCornerShape(10.dp))
+                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Cloud AI Status: ${matchingJob.status.label}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = jobColor,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.testTag("preview_cloud_status_label")
+                        )
+                        if (matchingJob.status == EnhancementStatus.FAILED ||
+                            matchingJob.status == EnhancementStatus.QUEUED
+                        ) {
+                            Text(
+                                text = "Retry",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = StudioAmber,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier
+                                    .clickable { onRetryCloudEnhancement(matchingJob.id) }
+                                    .padding(horizontal = 8.dp, vertical = 4.dp)
+                                    .testTag("preview_retry_cloud_button")
+                            )
+                        }
+                    }
+                }
             }
 
             if (uiState.capturedHistory.size > 1) {

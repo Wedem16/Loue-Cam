@@ -9,9 +9,10 @@ import android.media.ExifInterface
 import android.net.Uri
 import android.os.Build
 import android.util.Log
+import com.example.camera.cloud.CloudBackendClient
+import com.example.camera.cloud.CloudUploadOutcome
 import com.example.camera.model.PhotoFormatOption
 import com.google.firebase.Firebase
-import com.google.firebase.FirebaseApp
 import com.google.firebase.ai.GenerativeModel
 import com.google.firebase.ai.ai
 import com.google.firebase.ai.type.ImagePart
@@ -28,50 +29,35 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
+import java.io.IOException
 import java.io.InputStream
 import kotlin.math.max
 
+/**
+ * Photo decoding/encoding helpers and Gemini AI photo enhancement/editing via Firebase AI Logic
+ * (with optional custom HTTPS backend routing when configured by the user).
+ */
 object GeminiPhotoEnhancer {
 
     private const val TAG = "GeminiPhotoEnhancer"
+    private const val IMAGE_MODEL = "gemini-nano-banana-2.1"
     const val MAX_INPUT_EDGE_PX = 1536
-    const val DEFAULT_TIMEOUT_MS = 60_000L
+    const val DEFAULT_TIMEOUT_MS = 90_000L
     private const val MAX_IN_MEMORY_STREAM_BYTES = 32 * 1024 * 1024
 
     const val AUTO_ENHANCE_NATURAL_PROMPT =
-        "Subtly and naturally enhance this photograph: balance exposure, gently lift deep shadows without blowing highlights, and refine true-to-life color fidelity. Do NOT oversharpen edges, do NOT create HDR halos or crunchiness, and do NOT oversaturate colors. Preserve soft filmic micro-contrast, natural textures, and authentic skin tones."
+        "Subtly and naturally enhance this photograph: improve clarity and fine details, reduce image noise and compression artifacts, and balance exposure and dynamic range naturally. Preserve exact facial identity, facial structure, natural skin texture, hair, clothing, and background details without artificial smoothing, oversharpening, or oversaturation."
 
-    private val modelLock = Any()
+    const val NIGHT_SKY_ENHANCE_PROMPT =
+        "Naturally clean this night photograph: remove random white/colored sensor noise and hot pixels in dark skies while strictly preserving genuine stars, star brightness, natural night-sky darkness, foreground subjects, and original composition. Do NOT invent fake stars, over-brighten the sky, or create HDR halos."
 
-    @Volatile
-    private var cachedAppKey: String? = null
-
-    @Volatile
-    private var cachedModel: GenerativeModel? = null
-
-    private fun getImageEditModel(context: Context): GenerativeModel {
-        val app: FirebaseApp = ensureFirebaseAppInitialized(context)
-        val appKey = app.persistenceKey
-        val existing = cachedModel
-        if (existing != null && cachedAppKey == appKey) {
-            return existing
-        }
-        return synchronized(modelLock) {
-            val current = cachedModel
-            if (current != null && cachedAppKey == appKey) {
-                current
-            } else {
-                Firebase.ai(app = app).generativeModel(
-                    modelName = "gemini-nano-banana-2.1",
-                    generationConfig = generationConfig {
-                        responseModalities = listOf(ResponseModality.IMAGE)
-                    }
-                ).also { created ->
-                    cachedAppKey = appKey
-                    cachedModel = created
-                }
+    private val imageEditModel: GenerativeModel by lazy {
+        Firebase.ai.generativeModel(
+            modelName = IMAGE_MODEL,
+            generationConfig = generationConfig {
+                responseModalities = listOf(ResponseModality.IMAGE)
             }
-        }
+        )
     }
 
     suspend fun editBitmapWithGemini(
@@ -87,21 +73,42 @@ object GeminiPhotoEnhancer {
             return Result.failure(IllegalArgumentException("Enter a prompt describing how to edit the photo."))
         }
 
-        return try {
-            val model = getImageEditModel(context)
-            val normalizedInput = withContext(Dispatchers.Default) {
-                prepareBitmapForInference(inputBitmap)
-            }
+        val prefs = context.getSharedPreferences("optic600_prefs", Context.MODE_PRIVATE)
+        val backendUrl = prefs.getString("cloud_backend_base_url", null).orEmpty()
+        val consentGranted = prefs.getBoolean("cloud_ai_consent_granted", false)
 
+        val normalizedInput = withContext(Dispatchers.Default) {
+            prepareBitmapForInference(inputBitmap)
+        }
+
+        // If the user explicitly configured a custom HTTPS backend and consented, honor that endpoint.
+        if (consentGranted && CloudBackendClient.isValidHttpsBackendUrl(backendUrl)) {
+            return try {
+                withTimeout(timeoutMs) {
+                    CloudBackendClient.editBitmapOverHttps(
+                        backendBaseUrl = backendUrl,
+                        inputBitmap = normalizedInput,
+                        prompt = prompt
+                    )
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "HTTPS AI studio edit failed", e)
+                Result.failure(IllegalStateException(e.localizedMessage ?: "Cloud AI photo editing failed."))
+            }
+        }
+
+        // Default cloud AI path: Firebase AI Logic (Gemini API + App Check, no API key required)
+        return try {
             val response = withTimeout(timeoutMs) {
-                model.generateContent(
+                imageEditModel.generateContent(
                     content {
                         image(normalizedInput)
                         text(prompt)
                     }
                 )
             }
-
             val editedBitmap = response.candidates.firstOrNull()
                 ?.content?.parts?.filterIsInstance<ImagePart>()
                 ?.firstOrNull()?.image
@@ -109,35 +116,107 @@ object GeminiPhotoEnhancer {
             if (editedBitmap != null) {
                 Result.success(editedBitmap)
             } else {
-                val modelMessage = response.text?.takeIf { it.isNotBlank() }
-                    ?: "Gemini did not return an edited image."
-                Result.failure(IllegalStateException(modelMessage))
+                Result.failure(
+                    IllegalStateException("Gemini did not return an edited image. Try rephrasing your prompt.")
+                )
             }
-        } catch (_: TimeoutCancellationException) {
-            Log.e(TAG, "Gemini photo edit timed out")
-            Result.failure(IllegalStateException("Photo editing timed out after ${timeoutMs / 1000} seconds."))
-        } catch (_: RequestTimeoutException) {
-            Log.e(TAG, "Gemini request timed out on server")
-            Result.failure(IllegalStateException("Gemini request timed out. Please try again."))
+        } catch (e: TimeoutCancellationException) {
+            Log.e(TAG, "Gemini image edit timed out after ${timeoutMs}ms", e)
+            Result.failure(IllegalStateException("Image editing timed out after ${timeoutMs / 1000}s. Please try again."))
         } catch (e: QuotaExceededException) {
-            Log.e(TAG, "Gemini quota exceeded", e)
-            Result.failure(
-                IllegalStateException(
-                    "Quota exceeded. Gemini image editing requires an active Firebase Blaze plan or available quota."
-                )
-            )
-        } catch (e: ServerException) {
-            Log.e(TAG, "Gemini server/App Check error", e)
-            Result.failure(
-                IllegalStateException(
-                    e.localizedMessage ?: "Gemini service rejected the request. Check App Check and network connectivity."
-                )
-            )
+            Log.e(TAG, "Gemini quota exceeded during image edit", e)
+            Result.failure(IllegalStateException("Rate limit or quota exceeded. Please try again later."))
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            Log.e(TAG, "Gemini photo edit failed", e)
-            Result.failure(IllegalStateException(e.localizedMessage ?: "AI photo editing failed."))
+            Log.e(TAG, "Firebase AI image editing failed", e)
+            Result.failure(IllegalStateException(e.localizedMessage ?: "Gemini photo editing failed."))
+        }
+    }
+
+    suspend fun enhanceUriWithFirebaseAi(
+        context: Context,
+        sourceUri: Uri,
+        mode: String,
+        preserveStars: Boolean,
+        outputFormat: PhotoFormatOption = PhotoFormatOption.JPEG_MAX
+    ): CloudUploadOutcome {
+        val decoded = decodeScaledOrientedBitmap(
+            context = context,
+            uri = sourceUri,
+            maxEdgePx = MAX_INPUT_EDGE_PX
+        ) ?: return CloudUploadOutcome.PermanentFailure("Unable to decode captured photo for Gemini enhancement.")
+
+        val normalizedInput = withContext(Dispatchers.Default) {
+            prepareBitmapForInference(decoded)
+        }
+        if (normalizedInput !== decoded && !decoded.isRecycled) {
+            decoded.recycle()
+        }
+
+        val instruction = if (mode == "night_sky" || preserveStars) {
+            NIGHT_SKY_ENHANCE_PROMPT
+        } else {
+            AUTO_ENHANCE_NATURAL_PROMPT
+        }
+
+        return try {
+            val response = withTimeout(DEFAULT_TIMEOUT_MS) {
+                imageEditModel.generateContent(
+                    content {
+                        image(normalizedInput)
+                        text(instruction)
+                    }
+                )
+            }
+            val editedBitmap = response.candidates.firstOrNull()
+                ?.content?.parts?.filterIsInstance<ImagePart>()
+                ?.firstOrNull()?.image
+                ?: return CloudUploadOutcome.PermanentFailure("Gemini returned no enhanced image output.")
+
+            val (bytes, mime, ext) = encodeBitmap(editedBitmap, outputFormat)
+            val width = editedBitmap.width
+            val height = editedBitmap.height
+            if (!editedBitmap.isRecycled) {
+                editedBitmap.recycle()
+            }
+            CloudUploadOutcome.Success(
+                imageBytes = bytes,
+                mimeType = mime,
+                extension = ext,
+                width = width,
+                height = height,
+                serverDeletedTemp = false,
+                modelName = IMAGE_MODEL
+            )
+        } catch (e: TimeoutCancellationException) {
+            Log.w(TAG, "Gemini enhancement timed out; eligible for WorkManager retry", e)
+            CloudUploadOutcome.RetryableFailure("Gemini enhancement timed out")
+        } catch (e: RequestTimeoutException) {
+            Log.w(TAG, "Gemini request timed out; eligible for WorkManager retry", e)
+            CloudUploadOutcome.RetryableFailure("Gemini request timed out")
+        } catch (e: QuotaExceededException) {
+            Log.w(TAG, "Gemini quota exceeded; eligible for WorkManager retry", e)
+            CloudUploadOutcome.RetryableFailure("Rate limit exceeded")
+        } catch (e: IOException) {
+            Log.w(TAG, "Network I/O error during Gemini enhancement; eligible for WorkManager retry", e)
+            CloudUploadOutcome.RetryableFailure(e.localizedMessage ?: "Offline or network interrupted")
+        } catch (e: ServerException) {
+            Log.e(TAG, "Gemini server exception during enhancement", e)
+            if (GeminiSceneAdvisor.isTransientAiFailure(e)) {
+                CloudUploadOutcome.RetryableFailure(e.localizedMessage ?: "Temporary Gemini server overload")
+            } else {
+                CloudUploadOutcome.PermanentFailure(e.localizedMessage ?: "Firebase AI / App Check configuration error")
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.e(TAG, "Gemini enhancement failed", e)
+            CloudUploadOutcome.PermanentFailure(e.localizedMessage ?: "Gemini enhancement failed")
+        } finally {
+            if (!normalizedInput.isRecycled) {
+                normalizedInput.recycle()
+            }
         }
     }
 
@@ -199,8 +278,6 @@ object GeminiPhotoEnhancer {
     ): Bitmap? = withContext(Dispatchers.IO) {
         val resolver = context.contentResolver
 
-        // Prefer ImageDecoder on API 28+ because it handles Photo Picker URIs in a single open,
-        // applies EXIF orientation automatically, and natively supports HEIC/JPEG/PNG/WebP.
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             try {
                 val source = ImageDecoder.createSource(resolver, uri)
@@ -230,7 +307,6 @@ object GeminiPhotoEnhancer {
             }
         }
 
-        // Single-read byte buffer fallback so providers supporting only one stream open work reliably.
         try {
             val bytes = resolver.openInputStream(uri)?.use { stream ->
                 readStreamWithLimit(stream, MAX_IN_MEMORY_STREAM_BYTES)
@@ -252,7 +328,6 @@ object GeminiPhotoEnhancer {
                 }
             }
 
-            // Large stream (> 32 MB) fallback
             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             resolver.openInputStream(uri)?.use { stream ->
                 BitmapFactory.decodeStream(stream, null, bounds)

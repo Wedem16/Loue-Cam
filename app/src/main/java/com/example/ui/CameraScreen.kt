@@ -91,8 +91,11 @@ import com.example.camera.model.MoreSubMode
 import com.example.camera.processing.CameraLogEngine
 import com.example.camera.processing.ImageProcessingPipeline
 import com.example.camera.viewmodel.CameraViewModel
+import com.example.ui.components.AiEnhancementStatusPill
 import com.example.ui.components.AiPhotoEditorSheet
+import com.example.ui.components.CloudAiConsentDialog
 import com.example.ui.components.DraggableFloatingShutter
+import com.example.ui.components.EnhancementQueueSheet
 import com.example.ui.components.FilterStripBar
 import com.example.ui.components.HardwareDiagnosticsSheet
 import com.example.ui.components.HonorBottomDeck
@@ -171,6 +174,7 @@ fun CameraScreen(
     }
 
     DisposableEffect(lifecycleOwner) {
+        viewModel.bindLifecycleOwner(lifecycleOwner)
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_RESUME -> {
@@ -185,6 +189,7 @@ fun CameraScreen(
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
             lifecycleOwner.lifecycle.removeObserver(observer)
+            viewModel.bindLifecycleOwner(null)
         }
     }
 
@@ -228,7 +233,10 @@ fun CameraScreen(
                 }
             },
             onOpenDiagnostics = { viewModel.setDiagnosticsSheetVisible(true) },
-            onRestoreDefaults = viewModel::restoreDefaultSettings
+            onRestoreDefaults = viewModel::restoreDefaultSettings,
+            onSaveBackendUrl = viewModel::setBackendBaseUrl,
+            onOpenCloudConsent = viewModel::openCloudConsentPrompt,
+            onRevokeCloudConsent = viewModel::revokeCloudAiConsent
         )
     } else {
         BoxWithConstraints(
@@ -443,6 +451,7 @@ fun CameraScreen(
         QuickPreviewSheet(
             uiState = uiState,
             onEnhanceOffline = { uri, done -> viewModel.enhancePhotoOffline(uri, done) },
+            onRetryCloudEnhancement = viewModel::retryEnhancementJob,
             onOpenAiEditor = { uri -> viewModel.openAiEditor(uri) },
             onDismiss = { viewModel.setQuickPreviewSheetVisible(false) }
         )
@@ -455,6 +464,36 @@ fun CameraScreen(
             editorViewModel = aiEditorViewModel,
             onSaveEditedJpeg = viewModel::saveAiEditedJpeg,
             onDismiss = { viewModel.closeAiEditor() }
+        )
+    }
+
+    if (uiState.showCloudConsentDialog) {
+        CloudAiConsentDialog(
+            pendingFileName = uiState.pendingConsentFileName,
+            backendUrl = uiState.settings.backendBaseUrl,
+            onAllowCloudAi = { viewModel.grantCloudAiConsent(allowCloudUpload = true) },
+            onUseOfflineOnly = { viewModel.grantCloudAiConsent(allowCloudUpload = false) },
+            onDisableAutoAi = {
+                viewModel.grantCloudAiConsent(
+                    allowCloudUpload = false,
+                    disableAutoEnhanceCompletely = true
+                )
+            },
+            onDismiss = viewModel::dismissCloudConsentDialog
+        )
+    }
+
+    if (uiState.showEnhancementQueueSheet) {
+        EnhancementQueueSheet(
+            jobs = uiState.enhancementJobs,
+            onRetryJob = viewModel::retryEnhancementJob,
+            onPreviewEnhancedUri = { _ ->
+                viewModel.setEnhancementQueueSheetVisible(false)
+                viewModel.setQuickPreviewSheetVisible(true)
+            },
+            onClearCompleted = viewModel::clearCompletedEnhancementJobs,
+            onOpenSettings = { viewModel.setSettingsScreenVisible(true) },
+            onDismiss = { viewModel.setEnhancementQueueSheetVisible(false) }
         )
     }
 }
@@ -791,6 +830,17 @@ private fun CameraViewfinderArea(
                     color = CrispOffWhite
                 )
             }
+        }
+
+        // Active Cloud AI Enhancement Status Pill (Processing / Queued / Enhanced / Failed)
+        if (uiState.enhancementJobs.isNotEmpty() && !isMoreGrid) {
+            AiEnhancementStatusPill(
+                jobs = uiState.enhancementJobs,
+                onClick = { viewModel.setEnhancementQueueSheetVisible(true) },
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(top = if (uiState.activeMode == CameraMode.PRO) 58.dp else 10.dp, end = 12.dp)
+            )
         }
 
         // Active Log profile & GPU badge pill when Log curve is enabled

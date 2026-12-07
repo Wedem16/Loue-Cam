@@ -473,6 +473,11 @@ data class CameraSettingsState(
     val autoAiEnhance: Boolean = true,
     val nightSkyDenoiseMode: NightSkyDenoiseMode = NightSkyDenoiseMode.AUTO,
     val keepOriginalWithAi: Boolean = true,
+    // Cloud HTTPS AI Enhancement & Consent
+    val cloudAutoEnhanceEnabled: Boolean = true,
+    val cloudAiConsentGranted: Boolean = false,
+    val cloudAiConsentDeclined: Boolean = false,
+    val backendBaseUrl: String = "",
     // Video
     val videoResolution: VideoResolutionOption = VideoResolutionOption.UHD_4K,
     val videoFps: VideoFpsOption = VideoFpsOption.FPS_30,
@@ -544,6 +549,28 @@ data class VideoCaptureTelemetry(
     val isHardwareAccelerated: Boolean = true
 )
 
+enum class EnhancementStatus(val label: String) {
+    QUEUED("Queued"),
+    PROCESSING("Processing"),
+    ENHANCED("Enhanced"),
+    FAILED("Failed")
+}
+
+data class EnhancementJobRecord(
+    val id: String,
+    val originalUri: String,
+    val originalFileName: String,
+    val enhancedUri: String? = null,
+    val enhancedFileName: String? = null,
+    val status: EnhancementStatus,
+    val modeLabel: String = "Auto",
+    val summary: String? = null,
+    val errorMessage: String? = null,
+    val attemptCount: Int = 0,
+    val createdAtMs: Long = System.currentTimeMillis(),
+    val updatedAtMs: Long = System.currentTimeMillis()
+)
+
 data class CapturedMediaItem(
     val uri: Uri,
     val fileName: String,
@@ -586,6 +613,11 @@ data class CameraUiState(
     val showAiEditorSheet: Boolean = false,
     val aiEditorTargetUri: Uri? = null,
     val showAboutDialog: Boolean = false,
+    val showCloudConsentDialog: Boolean = false,
+    val pendingConsentCaptureUri: Uri? = null,
+    val pendingConsentFileName: String? = null,
+    val showEnhancementQueueSheet: Boolean = false,
+    val enhancementJobs: List<EnhancementJobRecord> = emptyList(),
     val showHistogram: Boolean = true,
     val flashMode: FlashMode = FlashMode.OFF,
     val settings: CameraSettingsState = CameraSettingsState(),

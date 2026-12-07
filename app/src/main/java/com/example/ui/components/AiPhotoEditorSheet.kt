@@ -75,6 +75,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
 import com.example.ai.AiEditStatus
 import com.example.ai.AiPhotoEditorViewModel
+import com.example.ai.GeminiAdvisorUiState
 import com.example.ui.theme.CrispOffWhite
 import com.example.ui.theme.DeepAmberContainer
 import com.example.ui.theme.GraphiteSurface
@@ -196,7 +197,7 @@ fun AiPhotoEditorSheet(
                                 .padding(horizontal = 8.dp, vertical = 2.dp)
                         ) {
                             Text(
-                                text = "GEMINI",
+                                text = "HONOR AI",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = StudioAmber,
                                 fontWeight = FontWeight.Bold
@@ -353,14 +354,15 @@ fun AiPhotoEditorSheet(
                         ) {
                             CircularProgressIndicator(color = StudioAmber)
                             Text(
-                                text = "Editing photo with Gemini...",
+                                text = "Synthesizing with Gemini AI...",
                                 style = MaterialTheme.typography.titleSmall,
                                 color = CrispOffWhite
                             )
                             Text(
-                                text = "This may take 30–60 seconds",
+                                text = "Running Firebase AI Logic (App Check attested · 15–45s)",
                                 style = MaterialTheme.typography.bodySmall,
-                                color = MutedSlate
+                                color = MutedSlate,
+                                textAlign = TextAlign.Center
                             )
                             TextButton(
                                 onClick = { editorViewModel.cancelActiveEdit() },
@@ -563,6 +565,33 @@ fun AiPhotoEditorSheet(
                     .horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
+                Box(
+                    modifier = Modifier
+                        .defaultMinSize(minHeight = 40.dp)
+                        .clip(RoundedCornerShape(20.dp))
+                        .background(DeepAmberContainer)
+                        .border(1.dp, StudioAmber, RoundedCornerShape(20.dp))
+                        .clickable(
+                            enabled = state.sourceBitmap != null &&
+                                state.advisorState !is GeminiAdvisorUiState.Loading &&
+                                state.advisorState !is GeminiAdvisorUiState.Streaming
+                        ) { editorViewModel.analyzeSceneWithGemini() }
+                        .padding(horizontal = 14.dp, vertical = 9.dp)
+                        .testTag("ai_editor_analyze_scene_button"),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = when (state.advisorState) {
+                            is GeminiAdvisorUiState.Loading -> "Analyzing..."
+                            is GeminiAdvisorUiState.Streaming -> "Streaming..."
+                            else -> "Analyze Scene (Gemini)"
+                        },
+                        style = MaterialTheme.typography.labelMedium,
+                        color = StudioAmber,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+
                 QuickEditPresets.forEach { (title, presetPrompt) ->
                     val selected = state.promptText == presetPrompt
                     Box(
@@ -587,6 +616,125 @@ fun AiPhotoEditorSheet(
                         )
                     }
                 }
+            }
+
+            // Gemini Scene Critique & Pro Advisor card (gemini-4-hydrogen -> gemini-3.5-flash-lite)
+            when (val adv = state.advisorState) {
+                is GeminiAdvisorUiState.Loading,
+                is GeminiAdvisorUiState.Streaming -> {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(GraphiteSurface)
+                            .border(1.dp, StudioAmber.copy(alpha = 0.4f), RoundedCornerShape(12.dp))
+                            .padding(12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        CircularProgressIndicator(
+                            color = StudioAmber,
+                            strokeWidth = 2.dp,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        val detail = if (adv is GeminiAdvisorUiState.Streaming) {
+                            "Streaming Gemini scene & Pro camera critique (${adv.partialChars} chars)..."
+                        } else {
+                            "Analyzing scene lighting & exposure with Gemini..."
+                        }
+                        Text(
+                            text = detail,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = CrispOffWhite
+                        )
+                    }
+                }
+
+                is GeminiAdvisorUiState.Success -> {
+                    val critique = adv.critique
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(GraphiteSurface)
+                            .border(1.dp, TelemetryEmerald.copy(alpha = 0.55f), RoundedCornerShape(12.dp))
+                            .padding(12.dp)
+                            .testTag("gemini_scene_critique_card"),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "Gemini · ${critique.sceneLabel}",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = StudioAmber,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Text(
+                                text = critique.modelUsed,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MutedSlate
+                            )
+                        }
+                        if (critique.lightingAssessment.isNotBlank()) {
+                            Text(
+                                text = critique.lightingAssessment,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = CrispOffWhite
+                            )
+                        }
+                        if (critique.recommendedProSettings.isNotBlank()) {
+                            Text(
+                                text = "Pro Recommendation: ${critique.recommendedProSettings}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = TelemetryEmerald
+                            )
+                        }
+                        critique.tips.take(3).forEach { tip ->
+                            Text(
+                                text = "• $tip",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MutedSlate
+                            )
+                        }
+                        if (critique.suggestedEditPrompt.isNotBlank()) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.End
+                            ) {
+                                TextButton(
+                                    onClick = { editorViewModel.applyQuickPreset(critique.suggestedEditPrompt) },
+                                    modifier = Modifier.defaultMinSize(minHeight = 40.dp)
+                                ) {
+                                    Text("Use Suggested Edit Prompt", color = StudioAmber)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                is GeminiAdvisorUiState.Error -> {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(RecordCrimson.copy(alpha = 0.16f))
+                            .border(1.dp, RecordCrimson.copy(alpha = 0.7f), RoundedCornerShape(12.dp))
+                            .padding(12.dp)
+                            .testTag("gemini_advisor_error_banner")
+                    ) {
+                        Text(
+                            text = adv.message,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = CrispOffWhite
+                        )
+                    }
+                }
+
+                GeminiAdvisorUiState.Idle -> Unit
             }
 
             // Primary CTAs: Offline HONOR AI Enhance + Gemini Prompt Edit

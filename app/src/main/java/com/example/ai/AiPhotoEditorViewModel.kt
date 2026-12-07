@@ -25,6 +25,7 @@ data class AiPhotoEditorState(
     val isLoadingSource: Boolean = false,
     val promptText: String = "",
     val status: AiEditStatus = AiEditStatus.Idle,
+    val advisorState: GeminiAdvisorUiState = GeminiAdvisorUiState.Idle,
     val showOriginalPreview: Boolean = false,
     val hasSavedCurrentEdit: Boolean = false
 )
@@ -36,17 +37,20 @@ class AiPhotoEditorViewModel(application: Application) : AndroidViewModel(applic
 
     private var activeEditJob: Job? = null
     private var activeLoadJob: Job? = null
+    private var activeAdvisorJob: Job? = null
 
     fun loadImageUri(uri: Uri?, forceReload: Boolean = false) {
         if (uri == null) {
             activeEditJob?.cancel()
             activeLoadJob?.cancel()
+            activeAdvisorJob?.cancel()
             _state.update {
                 it.copy(
                     sourceUri = null,
                     sourceBitmap = null,
                     isLoadingSource = false,
                     status = AiEditStatus.Idle,
+                    advisorState = GeminiAdvisorUiState.Idle,
                     showOriginalPreview = false,
                     hasSavedCurrentEdit = false
                 )
@@ -59,12 +63,14 @@ class AiPhotoEditorViewModel(application: Application) : AndroidViewModel(applic
 
         activeEditJob?.cancel()
         activeLoadJob?.cancel()
+        activeAdvisorJob?.cancel()
         _state.update {
             it.copy(
                 sourceUri = uri,
                 sourceBitmap = if (uri == it.sourceUri) it.sourceBitmap else null,
                 isLoadingSource = true,
                 status = AiEditStatus.Idle,
+                advisorState = GeminiAdvisorUiState.Idle,
                 showOriginalPreview = false,
                 hasSavedCurrentEdit = false
             )
@@ -199,6 +205,33 @@ class AiPhotoEditorViewModel(application: Application) : AndroidViewModel(applic
                     it.copy(
                         status = AiEditStatus.Error(
                             err.localizedMessage ?: "Offline HONOR AI enhancement failed."
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    fun analyzeSceneWithGemini() {
+        val inputBitmap = _state.value.sourceBitmap ?: run {
+            _state.update {
+                it.copy(advisorState = GeminiAdvisorUiState.Error("Select or capture a photo first before analyzing."))
+            }
+            return
+        }
+        activeAdvisorJob?.cancel()
+        activeAdvisorJob = viewModelScope.launch {
+            _state.update { it.copy(advisorState = GeminiAdvisorUiState.Loading) }
+            val result = GeminiSceneAdvisor.analyzePhoto(inputBitmap) { chars ->
+                _state.update { it.copy(advisorState = GeminiAdvisorUiState.Streaming(chars)) }
+            }
+            result.onSuccess { critique ->
+                _state.update { it.copy(advisorState = GeminiAdvisorUiState.Success(critique)) }
+            }.onFailure { err ->
+                _state.update {
+                    it.copy(
+                        advisorState = GeminiAdvisorUiState.Error(
+                            err.localizedMessage ?: "Gemini scene analysis failed."
                         )
                     )
                 }

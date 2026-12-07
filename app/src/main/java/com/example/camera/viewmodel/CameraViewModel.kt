@@ -7,12 +7,18 @@ import android.net.Uri
 import android.util.Size
 import android.view.Surface
 import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.viewModelScope
 import com.example.ai.GeminiPhotoEnhancer
 import com.example.camera.ai.HonorAiEnhancementEngine
 import com.example.camera.ai.NightSkyDenoiseEngine
+import com.example.camera.cloud.CloudBackendClient
+import com.example.camera.cloud.CloudEnhancementScheduler
+import com.example.camera.cloud.EnhancementQueueStore
 import com.example.camera.engine.Camera2Engine
 import com.example.camera.engine.CameraEngineCallbacks
+import com.example.camera.engine.CameraXCaptureEngine
 import com.example.camera.model.AspectRatioOption
 import com.example.camera.model.CameraDeviceInfo
 import com.example.camera.model.CameraFilter
@@ -21,6 +27,8 @@ import com.example.camera.model.CameraMode
 import com.example.camera.model.CameraSettingsState
 import com.example.camera.model.CameraUiState
 import com.example.camera.model.CapturedMediaItem
+import com.example.camera.model.EnhancementJobRecord
+import com.example.camera.model.EnhancementStatus
 import com.example.camera.model.FlashMode
 import com.example.camera.model.FocusReticleState
 import com.example.camera.model.GridOverlayType
@@ -58,6 +66,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     private val prober = CameraCapabilityProber(application)
     private val storage = MediaStoreRepository(application)
     private val sensorTelemetry = SensorTelemetryManager(application)
+    private val queueStore = EnhancementQueueStore(application)
 
     private val _uiState = MutableStateFlow(CameraUiState())
     val uiState: StateFlow<CameraUiState> = _uiState.asStateFlow()
@@ -77,6 +86,10 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     private var autoEnhanceJob: Job? = null
     private var currentDisplayRotation: Int = Surface.ROTATION_0
     private var isResumed: Boolean = false
+    private var lifecycleOwner: LifecycleOwner? = null
+    private var activeSurfaceTexture: SurfaceTexture? = null
+    private var useCameraXActive: Boolean = false
+    private val surfacedEnhancedJobs = mutableSetOf<String>()
 
     private val engineCallbacks = object : CameraEngineCallbacks {
         override fun onPreviewSizeChosen(size: Size, sensorOrientationDeg: Int, isFront: Boolean) {
@@ -114,9 +127,10 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             }
             postTransientStatus("Saved ${item.kind.badge}: ${item.fileName}")
 
-            val nightModePref = _uiState.value.settings.nightSkyDenoiseMode
+            val stateSnapshot = _uiState.value
+            val nightModePref = stateSnapshot.settings.nightSkyDenoiseMode
             val isNightCapture = item.kind == MediaKind.NIGHT ||
-                _uiState.value.activeMode == CameraMode.NIGHT
+                stateSnapshot.activeMode == CameraMode.NIGHT
             val shouldAutoEnhance = !item.isVideo &&
                 item.kind !in listOf(
                     MediaKind.AI_EDIT,
@@ -124,12 +138,12 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                     MediaKind.RAW_DNG,
                     MediaKind.PANORAMA
                 ) && (
-                    _uiState.value.isAiEnhanceEnabled ||
+                    stateSnapshot.isAiEnhanceEnabled ||
                         nightModePref == NightSkyDenoiseMode.ON ||
                         (nightModePref == NightSkyDenoiseMode.AUTO && isNightCapture)
                 )
             if (shouldAutoEnhance) {
-                autoEnhanceCapturedPhoto(item)
+                handlePostCaptureAutoEnhance(item, isNightCapture)
             }
         }
 
@@ -198,12 +212,17 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     private val engine = Camera2Engine(application, storage, engineCallbacks)
+    private val cameraXEngine = CameraXCaptureEngine(application, storage, engineCallbacks)
 
     init {
         val loadedSettings = loadPersistedSettings()
         sensorTelemetry.eisEnabled = loadedSettings.eisEnabled
         sensorTelemetry.horizonLockEnabled = loadedSettings.horizonLockEnabled
         sensorTelemetry.cropMarginPercent = loadedSettings.eisCropMarginPercent
+        val initialJobs = queueStore.getAll()
+        initialJobs.filter { it.status == EnhancementStatus.ENHANCED }.forEach {
+            surfacedEnhancedJobs.add(it.id)
+        }
         _uiState.update { state ->
             val nextState = if (loadedSettings.rememberSettings) {
                 loadPersistedSessionState(state, loadedSettings)
@@ -213,7 +232,16 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                     isAiEnhanceEnabled = loadedSettings.autoAiEnhance
                 )
             }
-            nextState.copy(activeLogProfile = computeEffectiveLogProfile(nextState))
+            nextState.copy(
+                activeLogProfile = computeEffectiveLogProfile(nextState),
+                enhancementJobs = initialJobs
+            )
+        }
+
+        viewModelScope.launch {
+            EnhancementQueueStore.updatesFlow.collect { jobs ->
+                applyUpdatedEnhancementJobs(jobs)
+            }
         }
 
         // Note: Viewfinder reads telemetryFlow directly in graphicsLayer/overlays so sensor events
@@ -280,10 +308,19 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    fun bindLifecycleOwner(owner: LifecycleOwner?) {
+        lifecycleOwner = owner
+        cameraXEngine.setLifecycleOwner(owner)
+        if (owner != null && _uiState.value.hasCameraPermission && isResumed && activeSurfaceTexture != null) {
+            openActiveCamera()
+        }
+    }
+
     fun onLifecycleResume(rotation: Int) {
         isResumed = true
         currentDisplayRotation = rotation
         sensorTelemetry.start()
+        _uiState.update { it.copy(enhancementJobs = queueStore.getAll()) }
         if (_uiState.value.hasCameraPermission) {
             openActiveCamera()
         }
@@ -294,19 +331,30 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         recordingTimerJob?.cancel()
         countdownJob?.cancel()
         sensorTelemetry.stop()
+        cameraXEngine.unbindSync()
+        useCameraXActive = false
         engine.closeCamera()
         engine.stopBackgroundThread()
     }
 
     fun onSurfaceTextureAvailable(surfaceTexture: SurfaceTexture, rotation: Int) {
         currentDisplayRotation = rotation
-        engine.attachSurfaceTexture(surfaceTexture, rotation)
+        activeSurfaceTexture = surfaceTexture
+        if (shouldUseCameraX(_uiState.value)) {
+            engine.detachSurfaceTexture()
+            cameraXEngine.attachSurfaceTexture(surfaceTexture, rotation)
+        } else {
+            cameraXEngine.detachSurfaceTexture()
+            engine.attachSurfaceTexture(surfaceTexture, rotation)
+        }
         if (_uiState.value.hasCameraPermission && isResumed) {
             openActiveCamera()
         }
     }
 
     fun onSurfaceTextureDestroyed() {
+        activeSurfaceTexture = null
+        cameraXEngine.detachSurfaceTexture()
         engine.detachSurfaceTexture()
     }
 
@@ -314,9 +362,61 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         engine.updateFullViewportRatio(ratio)
     }
 
+    private fun shouldUseCameraX(state: CameraUiState): Boolean {
+        val owner = lifecycleOwner ?: return false
+        if (!owner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) return false
+        if (state.isRecording) return false
+        if (state.settings.photoFormat.needsRaw || state.useFullResolution) return false
+        return (state.activeMode == CameraMode.PHOTO || state.activeMode == CameraMode.PORTRAIT) &&
+            state.activeMoreSubMode == MoreSubMode.NONE
+    }
+
     private fun openActiveCamera() {
         val s = _uiState.value
         val cam = s.activeCamera ?: return
+        val st = activeSurfaceTexture ?: return
+        val owner = lifecycleOwner
+        if (shouldUseCameraX(s) && owner != null) {
+            engine.detachSurfaceTexture()
+            useCameraXActive = true
+            cameraXEngine.attachSurfaceTexture(st, currentDisplayRotation)
+            cameraXEngine.bind(
+                owner = owner,
+                cameraInfo = cam,
+                mode = s.activeMode,
+                photoHdr = s.isPhotoHdrEnabled,
+                filter = s.activeFilter,
+                flash = s.flashMode,
+                zoom = s.zoomRatio,
+                settings = s.settings,
+                rotation = currentDisplayRotation,
+                onFallbackToCamera2 = {
+                    useCameraXActive = false
+                    activeSurfaceTexture?.let { fallbackSurface ->
+                        engine.attachSurfaceTexture(fallbackSurface, currentDisplayRotation)
+                        engine.configureAndOpen(
+                            cameraInfo = cam,
+                            mode = s.activeMode,
+                            subMode = s.activeMoreSubMode,
+                            fullRes = s.useFullResolution,
+                            photoHdr = s.isPhotoHdrEnabled,
+                            filter = s.activeFilter,
+                            flash = s.flashMode,
+                            zoom = s.zoomRatio,
+                            pro = s.proControls,
+                            settings = s.settings,
+                            highSpeedProfile = s.selectedHighSpeedProfile,
+                            rotation = currentDisplayRotation
+                        )
+                    }
+                }
+            )
+            return
+        }
+
+        useCameraXActive = false
+        cameraXEngine.detachSurfaceTexture()
+        engine.attachSurfaceTexture(st, currentDisplayRotation)
         engine.configureAndOpen(
             cameraInfo = cam,
             mode = s.activeMode,
@@ -723,6 +823,12 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         } else {
             prefs.edit().putBoolean("remember", false).apply()
         }
+        prefs.edit()
+            .putBoolean("cloud_auto_enhance_enabled", next.cloudAutoEnhanceEnabled)
+            .putBoolean("cloud_ai_consent_granted", next.cloudAiConsentGranted)
+            .putBoolean("cloud_ai_consent_declined", next.cloudAiConsentDeclined)
+            .putString("cloud_backend_base_url", next.backendBaseUrl)
+            .apply()
         val needsSession = prev.videoResolution != next.videoResolution ||
             prev.videoFps != next.videoFps ||
             prev.videoFormat != next.videoFormat ||
@@ -874,7 +980,11 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update {
             it.copy(focusReticle = FocusReticleState(normX, normY, visible = true))
         }
-        engine.triggerTapToFocus(normX, normY)
+        if (useCameraXActive && cameraXEngine.isActive()) {
+            cameraXEngine.triggerTapToFocus(normX, normY)
+        } else {
+            engine.triggerTapToFocus(normX, normY)
+        }
         focusHideJob?.cancel()
         focusHideJob = viewModelScope.launch {
             delay(1800)
@@ -891,13 +1001,20 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 (state.activeMoreSubMode == MoreSubMode.SLOW_MO ||
                     state.activeMoreSubMode == MoreSubMode.TIME_LAPSE ||
                     state.activeMoreSubMode == MoreSubMode.MULTI_VIDEO))
+        val captureAction = {
+            if (useCameraXActive && cameraXEngine.isActive() && !isVideoMode && state.longExposureRemainingSec == 0) {
+                cameraXEngine.captureStillPhoto()
+            } else {
+                engine.captureStillOrMode()
+            }
+        }
         if (isVideoMode || state.longExposureRemainingSec > 0) {
             engine.captureStillOrMode()
             return
         }
         val timerSec = state.settings.timerSeconds
         if (timerSec <= 0) {
-            engine.captureStillOrMode()
+            captureAction()
         } else {
             if (countdownJob?.isActive == true) {
                 countdownJob?.cancel()
@@ -910,7 +1027,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                     delay(1000)
                 }
                 _uiState.update { it.copy(countdownRemainingSec = 0) }
-                engine.captureStillOrMode()
+                captureAction()
             }
         }
     }
@@ -918,7 +1035,11 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     fun onShutterLongPressBurst() {
         val state = _uiState.value
         if (state.activeMode == CameraMode.PHOTO) {
-            engine.captureBurstSequence(frameCount = 6)
+            if (useCameraXActive && cameraXEngine.isActive()) {
+                cameraXEngine.captureStillPhoto()
+            } else {
+                engine.captureBurstSequence(frameCount = 6)
+            }
         }
     }
 
@@ -1004,6 +1125,245 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 onComplete(null)
             }
         }
+    }
+
+    private fun handlePostCaptureAutoEnhance(
+        originalItem: CapturedMediaItem,
+        isNightCapture: Boolean
+    ) {
+        val settings = _uiState.value.settings
+        if (settings.cloudAutoEnhanceEnabled && _uiState.value.isAiEnhanceEnabled) {
+            if (!settings.cloudAiConsentGranted && !settings.cloudAiConsentDeclined) {
+                _uiState.update {
+                    it.copy(
+                        showCloudConsentDialog = true,
+                        pendingConsentCaptureUri = originalItem.uri,
+                        pendingConsentFileName = originalItem.fileName
+                    )
+                }
+                return
+            }
+            if (settings.cloudAiConsentGranted) {
+                enqueueCloudWorkManagerJob(originalItem, isNightCapture)
+                return
+            }
+        }
+        autoEnhanceCapturedPhoto(originalItem)
+    }
+
+    private fun enqueueCloudWorkManagerJob(
+        originalItem: CapturedMediaItem,
+        isNightCapture: Boolean,
+        existingJobId: String? = null
+    ) {
+        val state = _uiState.value
+        val sceneMode = when {
+            isNightCapture || originalItem.kind == MediaKind.NIGHT -> "night_sky"
+            originalItem.kind == MediaKind.PORTRAIT || state.activeMode == CameraMode.PORTRAIT -> "portrait"
+            else -> "auto"
+        }
+        val preserveStars = isNightCapture || state.settings.nightSkyDenoiseMode != NightSkyDenoiseMode.OFF
+        val record = CloudEnhancementScheduler.enqueuePhotoEnhancement(
+            context = getApplication(),
+            sourceUri = originalItem.uri,
+            fileName = originalItem.fileName,
+            sceneMode = sceneMode,
+            preserveStars = preserveStars,
+            outputFormat = state.settings.photoFormat,
+            backendBaseUrl = state.settings.backendBaseUrl,
+            existingJobId = existingJobId
+        )
+        _uiState.update { current ->
+            val updated = listOf(record) + current.enhancementJobs.filterNot { it.id == record.id }
+            current.copy(enhancementJobs = updated.take(40))
+        }
+        postTransientStatus("Queued AI Enhancement for ${originalItem.fileName}")
+    }
+
+    private fun applyUpdatedEnhancementJobs(jobs: List<EnhancementJobRecord>) {
+        var newlyCompletedItem: CapturedMediaItem? = null
+        jobs.forEach { job ->
+            if (job.status == EnhancementStatus.ENHANCED &&
+                job.enhancedUri != null &&
+                surfacedEnhancedJobs.add(job.id)
+            ) {
+                val enhUri = runCatching { Uri.parse(job.enhancedUri) }.getOrNull()
+                val origUri = runCatching { Uri.parse(job.originalUri) }.getOrNull()
+                if (enhUri != null) {
+                    val alreadyInHistory = _uiState.value.capturedHistory.any { it.uri == enhUri }
+                    if (!alreadyInHistory) {
+                        newlyCompletedItem = CapturedMediaItem(
+                            uri = enhUri,
+                            fileName = job.enhancedFileName ?: "OPTIC600_AI_ENH.jpg",
+                            kind = MediaKind.AI_EDIT,
+                            timestampMs = job.updatedAtMs,
+                            metadataSummary = job.summary ?: "HONOR Cloud AI Enhanced",
+                            isVideo = false,
+                            pairedOriginalUri = origUri,
+                            aiEnhancementSummary = job.summary
+                        )
+                    }
+                }
+            }
+        }
+
+        _uiState.update { state ->
+            val updatedHistory = if (newlyCompletedItem != null) {
+                (listOf(newlyCompletedItem!!) + state.capturedHistory).take(24)
+            } else {
+                state.capturedHistory
+            }
+            state.copy(
+                enhancementJobs = jobs,
+                latestMedia = newlyCompletedItem ?: state.latestMedia,
+                capturedHistory = updatedHistory
+            )
+        }
+        newlyCompletedItem?.let { item ->
+            postTransientStatus("AI Enhanced saved: ${item.fileName}")
+        }
+    }
+
+    fun grantCloudAiConsent(allowCloudUpload: Boolean, disableAutoEnhanceCompletely: Boolean = false) {
+        val pendingUri = _uiState.value.pendingConsentCaptureUri
+        val pendingName = _uiState.value.pendingConsentFileName
+        updateSettings { s ->
+            when {
+                disableAutoEnhanceCompletely -> s.copy(
+                    autoAiEnhance = false,
+                    cloudAutoEnhanceEnabled = false,
+                    cloudAiConsentGranted = false,
+                    cloudAiConsentDeclined = true
+                )
+                allowCloudUpload -> s.copy(
+                    autoAiEnhance = true,
+                    cloudAutoEnhanceEnabled = true,
+                    cloudAiConsentGranted = true,
+                    cloudAiConsentDeclined = false
+                )
+                else -> s.copy(
+                    autoAiEnhance = true,
+                    cloudAutoEnhanceEnabled = false,
+                    cloudAiConsentGranted = false,
+                    cloudAiConsentDeclined = true
+                )
+            }
+        }
+        _uiState.update {
+            it.copy(
+                isAiEnhanceEnabled = !disableAutoEnhanceCompletely,
+                showCloudConsentDialog = false,
+                pendingConsentCaptureUri = null,
+                pendingConsentFileName = null
+            )
+        }
+
+        if (disableAutoEnhanceCompletely) {
+            postTransientStatus("Auto AI Enhance disabled")
+            return
+        }
+
+        if (allowCloudUpload) {
+            if (pendingUri != null) {
+                val pendingItem = _uiState.value.capturedHistory.firstOrNull { it.uri == pendingUri }
+                    ?: CapturedMediaItem(
+                        uri = pendingUri,
+                        fileName = pendingName ?: "OPTIC600.jpg",
+                        kind = MediaKind.JPEG,
+                        timestampMs = System.currentTimeMillis(),
+                        metadataSummary = "Original"
+                    )
+                enqueueCloudWorkManagerJob(
+                    originalItem = pendingItem,
+                    isNightCapture = _uiState.value.activeMode == CameraMode.NIGHT
+                )
+            } else {
+                postTransientStatus("Cloud AI consent saved (Gemini API ready)")
+            }
+        } else {
+            postTransientStatus("On-device AI only mode active (no cloud uploads)")
+            if (pendingUri != null) {
+                enhancePhotoOffline(pendingUri)
+            }
+        }
+    }
+
+    fun dismissCloudConsentDialog() {
+        _uiState.update {
+            it.copy(
+                showCloudConsentDialog = false,
+                pendingConsentCaptureUri = null,
+                pendingConsentFileName = null
+            )
+        }
+    }
+
+    fun openCloudConsentPrompt() {
+        _uiState.update { it.copy(showCloudConsentDialog = true) }
+    }
+
+    fun revokeCloudAiConsent() {
+        CloudEnhancementScheduler.cancelAllPending(getApplication())
+        updateSettings {
+            it.copy(
+                cloudAiConsentGranted = false,
+                cloudAiConsentDeclined = true,
+                cloudAutoEnhanceEnabled = false
+            )
+        }
+        postTransientStatus("Cloud AI consent revoked — originals stay local")
+    }
+
+    fun setBackendBaseUrl(rawUrl: String): Boolean {
+        val trimmed = rawUrl.trim()
+        if (trimmed.isNotEmpty() && !CloudBackendClient.isValidHttpsBackendUrl(trimmed)) {
+            postTransientStatus("Backend URL must start with https:// and contain no spaces")
+            return false
+        }
+        val normalized = if (trimmed.isEmpty()) "" else CloudBackendClient.normalizeBaseUrl(trimmed)
+        updateSettings { it.copy(backendBaseUrl = normalized) }
+        postTransientStatus(
+            if (normalized.isEmpty()) "Cloud backend URL cleared" else "HTTPS backend configured"
+        )
+        return true
+    }
+
+    fun retryEnhancementJob(jobId: String) {
+        val job = _uiState.value.enhancementJobs.firstOrNull { it.id == jobId }
+            ?: queueStore.getById(jobId)
+            ?: return
+        val sourceUri = runCatching { Uri.parse(job.originalUri) }.getOrNull() ?: return
+        val settings = _uiState.value.settings
+        if (!settings.cloudAiConsentGranted) {
+            _uiState.update {
+                it.copy(
+                    showCloudConsentDialog = true,
+                    pendingConsentCaptureUri = sourceUri,
+                    pendingConsentFileName = job.originalFileName
+                )
+            }
+            return
+        }
+        val syntheticItem = CapturedMediaItem(
+            uri = sourceUri,
+            fileName = job.originalFileName,
+            kind = MediaKind.JPEG,
+            timestampMs = job.createdAtMs,
+            metadataSummary = "Original"
+        )
+        enqueueCloudWorkManagerJob(
+            originalItem = syntheticItem,
+            isNightCapture = job.modeLabel.contains("Night", ignoreCase = true),
+            existingJobId = job.id
+        )
+    }
+
+    fun setEnhancementQueueSheetVisible(visible: Boolean) {
+        _uiState.update { it.copy(showEnhancementQueueSheet = visible) }
+    }
+
+    fun clearCompletedEnhancementJobs() {
+        queueStore.clearCompleted()
     }
 
     private fun autoEnhanceCapturedPhoto(originalItem: CapturedMediaItem) {
@@ -1230,15 +1590,26 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
     private fun syncLiveEngineControls() {
         val s = _uiState.value
-        engine.updateLiveControls(
-            photoHdr = s.isPhotoHdrEnabled,
-            filter = s.activeFilter,
-            flash = s.flashMode,
-            zoom = s.zoomRatio,
-            pro = s.proControls,
-            settings = s.settings,
-            rotation = currentDisplayRotation
-        )
+        if (useCameraXActive && cameraXEngine.isActive()) {
+            cameraXEngine.applyLiveControls(
+                photoHdr = s.isPhotoHdrEnabled,
+                filter = s.activeFilter,
+                flash = s.flashMode,
+                zoom = s.zoomRatio,
+                settings = s.settings,
+                rotation = currentDisplayRotation
+            )
+        } else {
+            engine.updateLiveControls(
+                photoHdr = s.isPhotoHdrEnabled,
+                filter = s.activeFilter,
+                flash = s.flashMode,
+                zoom = s.zoomRatio,
+                pro = s.proControls,
+                settings = s.settings,
+                rotation = currentDisplayRotation
+            )
+        }
     }
 
     private fun postTransientStatus(msg: String) {
@@ -1415,6 +1786,10 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             .putBoolean("auto_ai_enhance", s.autoAiEnhance)
             .putString("night_sky_denoise", s.nightSkyDenoiseMode.name)
             .putBoolean("keep_orig_ai", s.keepOriginalWithAi)
+            .putBoolean("cloud_auto_enhance_enabled", s.cloudAutoEnhanceEnabled)
+            .putBoolean("cloud_ai_consent_granted", s.cloudAiConsentGranted)
+            .putBoolean("cloud_ai_consent_declined", s.cloudAiConsentDeclined)
+            .putString("cloud_backend_base_url", s.backendBaseUrl)
             .putString("vid_res", s.videoResolution.name)
             .putString("vid_fps", s.videoFps.name)
             .putString("vid_format", s.videoFormat.name)
@@ -1443,7 +1818,19 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     private fun loadPersistedSettings(): CameraSettingsState {
-        if (!prefs.getBoolean("remember", true)) return CameraSettingsState(rememberSettings = false)
+        val cloudAuto = prefs.getBoolean("cloud_auto_enhance_enabled", true)
+        val cloudConsent = prefs.getBoolean("cloud_ai_consent_granted", false)
+        val cloudDeclined = prefs.getBoolean("cloud_ai_consent_declined", false)
+        val backendUrl = prefs.getString("cloud_backend_base_url", "") ?: ""
+        if (!prefs.getBoolean("remember", true)) {
+            return CameraSettingsState(
+                rememberSettings = false,
+                cloudAutoEnhanceEnabled = cloudAuto,
+                cloudAiConsentGranted = cloudConsent,
+                cloudAiConsentDeclined = cloudDeclined,
+                backendBaseUrl = backendUrl
+            )
+        }
         return CameraSettingsState(
             watermarkEnabled = prefs.getBoolean("watermark", false),
             rememberSettings = prefs.getBoolean("remember", true),
@@ -1468,6 +1855,10 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 NightSkyDenoiseMode.valueOf(prefs.getString("night_sky_denoise", NightSkyDenoiseMode.AUTO.name)!!)
             }.getOrDefault(NightSkyDenoiseMode.AUTO),
             keepOriginalWithAi = prefs.getBoolean("keep_orig_ai", true),
+            cloudAutoEnhanceEnabled = cloudAuto,
+            cloudAiConsentGranted = cloudConsent,
+            cloudAiConsentDeclined = cloudDeclined,
+            backendBaseUrl = backendUrl,
             videoResolution = runCatching {
                 VideoResolutionOption.valueOf(prefs.getString("vid_res", VideoResolutionOption.UHD_4K.name)!!)
             }.getOrDefault(VideoResolutionOption.UHD_4K),
@@ -1512,5 +1903,6 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     override fun onCleared() {
         super.onCleared()
         onLifecyclePause()
+        cameraXEngine.release()
     }
 }
