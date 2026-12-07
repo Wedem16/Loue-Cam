@@ -27,6 +27,7 @@ import android.media.ImageReader
 import android.media.MediaActionSound
 import android.media.MediaCodecInfo
 import android.media.MediaCodecList
+import android.media.MediaFormat
 import android.media.MediaRecorder
 import android.os.Build
 import android.os.Handler
@@ -656,6 +657,8 @@ class Camera2Engine(
                 noiseReductionAudio = settingsState.audioNoiseReduction,
                 isTimeLapseMode = isTimeLapse
             )
+            val effectiveCfg = hwVideoRecorder.currentPreparedConfig() ?: resolvedCfg
+            activeVideoEncoderConfig = effectiveCfg
             val persistentSurface = prewarmRes.getOrNull()
             if (persistentSurface != null && persistentSurface.isValid) {
                 activePersistentVideoSurface = persistentSurface
@@ -663,16 +666,16 @@ class Camera2Engine(
             } else {
                 activePersistentVideoSurface = null
             }
-            if (resolvedCfg.downgradeNote != null) {
-                callbacks.onError(resolvedCfg.downgradeNote)
+            if (effectiveCfg.downgradeNote != null) {
+                callbacks.onError(effectiveCfg.downgradeNote)
             }
             callbacks.onVideoTelemetryUpdated(
                 VideoCaptureTelemetry(
-                    requestedFps = resolvedCfg.targetFps,
+                    requestedFps = effectiveCfg.targetFps,
                     measuredFps = 0f,
-                    encoderName = resolvedCfg.codecName ?: "HW MediaCodec",
+                    encoderName = effectiveCfg.codecName ?: "HW MediaCodec",
                     thermalStatusLabel = VideoEncoderAdvisor.currentThermalStatusLabel(context),
-                    isHardwareAccelerated = resolvedCfg.isHardwareAccelerated
+                    isHardwareAccelerated = effectiveCfg.isHardwareAccelerated
                 )
             )
         } else {
@@ -2056,10 +2059,45 @@ class Camera2Engine(
             (fmt.usesHevc || settingsState.efficientVideoFormat ||
                 fmt == VideoFormatOption.AV1_HDR || fmt == VideoFormatOption.VP9_WEBM)
 
-        return recorder.apply {
+        val rawBitrateBps = if (settingsState.videoBitrate.bps > 0) {
+            settingsState.videoBitrate.bps
+        } else {
+            when {
+                videoSize.width >= 3840 && fps >= 60 -> 80_000_000
+                videoSize.width >= 3840 -> 50_000_000
+                fps >= 120 -> 40_000_000
+                fps >= 60 -> 28_000_000
+                else -> 16_000_000
+            }
+        }
+
+        val targetMime = when {
+            supportsVp9 -> MediaFormat.MIMETYPE_VIDEO_VP9
+            supportsAv1 -> "video/av01"
+            useHevc -> MediaFormat.MIMETYPE_VIDEO_HEVC
+            else -> MediaFormat.MIMETYPE_VIDEO_AVC
+        }
+        val selectedEncoder = VideoEncoderAdvisor.findBestHardwareEncoder(
+            targetMime,
+            videoSize.width,
+            videoSize.height,
+            fps
+        )
+        val encoderCaps = selectedEncoder?.first?.let { codec ->
+            runCatching { codec.getCapabilitiesForType(targetMime) }.getOrNull()
+        }
+        val clampedBitrateBps = encoderCaps?.videoCapabilities?.bitrateRange?.let { range ->
+            rawBitrateBps.coerceIn(range.lower, range.upper)
+        } ?: rawBitrateBps
+
+        fun configureRecorder(
+            rec: MediaRecorder,
+            useBaselineFallback: Boolean
+        ) {
+            rec.reset()
             if (includeAudio) {
                 try {
-                    setAudioSource(
+                    rec.setAudioSource(
                         if (settingsState.audioNoiseReduction) {
                             MediaRecorder.AudioSource.VOICE_RECOGNITION
                         } else {
@@ -2067,80 +2105,66 @@ class Camera2Engine(
                         }
                     )
                 } catch (_: Exception) {
-                    runCatching { setAudioSource(MediaRecorder.AudioSource.MIC) }
+                    runCatching { rec.setAudioSource(MediaRecorder.AudioSource.MIC) }
                 }
             }
-            setVideoSource(MediaRecorder.VideoSource.SURFACE)
-            setOutputFormat(
-                if (supportsVp9) MediaRecorder.OutputFormat.WEBM else MediaRecorder.OutputFormat.MPEG_4
+            rec.setVideoSource(MediaRecorder.VideoSource.SURFACE)
+            val fallbackHevc = !useBaselineFallback && useHevc
+            val fallbackVp9 = !useBaselineFallback && supportsVp9
+            val fallbackAv1 = !useBaselineFallback && supportsAv1
+            rec.setOutputFormat(
+                if (fallbackVp9) MediaRecorder.OutputFormat.WEBM else MediaRecorder.OutputFormat.MPEG_4
             )
-            setOutputFile(target.fileDescriptor.fileDescriptor)
-            setVideoEncoder(
+            rec.setOutputFile(target.fileDescriptor.fileDescriptor)
+            rec.setVideoEncoder(
                 when {
-                    supportsVp9 -> MediaRecorder.VideoEncoder.VP9
-                    supportsAv1 && Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE ->
+                    fallbackVp9 -> MediaRecorder.VideoEncoder.VP9
+                    fallbackAv1 && Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE ->
                         MediaRecorder.VideoEncoder.AV1
-                    useHevc -> MediaRecorder.VideoEncoder.HEVC
+                    fallbackHevc -> MediaRecorder.VideoEncoder.HEVC
                     else -> MediaRecorder.VideoEncoder.H264
                 }
             )
-            if (useHevc && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                try {
-                    val profile = when (fmt) {
-                        VideoFormatOption.HDR10_PLUS -> MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10HDR10Plus
-                        VideoFormatOption.HDR10_STATIC -> MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10HDR10
-                        VideoFormatOption.DOLBY_VISION_HDR,
-                        VideoFormatOption.HLG10_HDR,
-                        VideoFormatOption.LOG_CINE_10BIT -> MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10
-                        else -> MediaCodecInfo.CodecProfileLevel.HEVCProfileMain
-                    }
-                    setVideoEncodingProfileLevel(profile, MediaCodecInfo.CodecProfileLevel.HEVCMainTierLevel51)
-                } catch (_: Exception) {
-                }
-            } else if (!supportsVp9 && !supportsAv1 && !useHevc && fmt == VideoFormatOption.H264_HIGH &&
-                Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
-            ) {
-                try {
-                    setVideoEncodingProfileLevel(
-                        MediaCodecInfo.CodecProfileLevel.AVCProfileHigh,
-                        MediaCodecInfo.CodecProfileLevel.AVCLevel51
-                    )
-                } catch (_: Exception) {
+            if (!useBaselineFallback && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && (fallbackHevc || !fallbackVp9 && !fallbackAv1)) {
+                val verified = VideoEncoderAdvisor.findSupportedProfileLevel(
+                    codecCaps = encoderCaps,
+                    mimeType = targetMime,
+                    useTenBitProfile = fallbackHevc && fmt.isHdr10Bit
+                )
+                if (verified != null) {
+                    runCatching { rec.setVideoEncodingProfileLevel(verified.profile, verified.level) }
                 }
             }
 
             if (includeAudio) {
                 try {
-                    setAudioEncoder(
-                        if (supportsVp9) MediaRecorder.AudioEncoder.VORBIS else MediaRecorder.AudioEncoder.AAC
+                    rec.setAudioEncoder(
+                        if (fallbackVp9) MediaRecorder.AudioEncoder.VORBIS else MediaRecorder.AudioEncoder.AAC
                     )
-                    setAudioEncodingBitRate(192_000)
-                    setAudioSamplingRate(48_000)
+                    rec.setAudioEncodingBitRate(192_000)
+                    rec.setAudioSamplingRate(48_000)
                 } catch (_: Exception) {
                 }
             }
 
-            val bitrateBps = if (settingsState.videoBitrate.bps > 0) {
-                settingsState.videoBitrate.bps
-            } else {
-                when {
-                    videoSize.width >= 3840 && fps >= 60 -> 80_000_000
-                    videoSize.width >= 3840 -> 50_000_000
-                    fps >= 120 -> 40_000_000
-                    fps >= 60 -> 28_000_000
-                    else -> 16_000_000
-                }
-            }
-            setVideoEncodingBitRate(bitrateBps)
-            setVideoFrameRate(fps)
+            rec.setVideoEncodingBitRate(clampedBitrateBps)
+            rec.setVideoFrameRate(if (useBaselineFallback) minOf(fps, 30) else fps)
             if (isTimeLapse) {
-                setCaptureRate(2.0)
+                rec.setCaptureRate(2.0)
             }
-            setVideoSize(videoSize.width, videoSize.height)
+            rec.setVideoSize(videoSize.width, videoSize.height)
             if (info != null) {
-                setOrientationHint(computeJpegOrientation(info))
+                rec.setOrientationHint(computeJpegOrientation(info))
             }
-            prepare()
+            rec.prepare()
+        }
+
+        return try {
+            configureRecorder(recorder, useBaselineFallback = false)
+            recorder
+        } catch (_: Exception) {
+            configureRecorder(recorder, useBaselineFallback = true)
+            recorder
         }
     }
 

@@ -16,6 +16,9 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.os.ParcelFileDescriptor
 import android.os.SystemClock
+import android.util.Log
+import android.util.Range
+import android.util.Size
 import android.view.Surface
 import java.nio.ByteBuffer
 import java.util.concurrent.atomic.AtomicBoolean
@@ -44,6 +47,66 @@ data class RecordedVideoStats(
  * startup delay from ~800ms down to ~20ms and maintains true steady 60fps frame delivery.
  */
 class HardwareVideoRecorder {
+
+    companion object {
+        private const val TAG = "HardwareVideoRecorder"
+
+        internal data class VideoCodecConfigurePlan(
+            val mimeType: String,
+            val preferredCodecName: String?,
+            val width: Int,
+            val height: Int,
+            val targetFps: Int,
+            val bitrateBps: Int,
+            val verifiedProfileLevel: VerifiedProfileLevel?,
+            val includeOperatingRate: Boolean,
+            val includeLowLatency: Boolean,
+            val includeVbrMode: Boolean,
+            val includeTenBitColorMetadata: Boolean
+        )
+
+        internal fun buildMediaFormatForPlan(plan: VideoCodecConfigurePlan): MediaFormat {
+            return MediaFormat.createVideoFormat(plan.mimeType, plan.width, plan.height).apply {
+                setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+                setInteger(MediaFormat.KEY_BIT_RATE, plan.bitrateBps)
+                setInteger(MediaFormat.KEY_FRAME_RATE, plan.targetFps)
+                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+
+                if (plan.includeVbrMode) {
+                    setInteger(
+                        MediaFormat.KEY_BITRATE_MODE,
+                        MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR
+                    )
+                }
+                if (plan.includeOperatingRate) {
+                    setInteger(MediaFormat.KEY_PRIORITY, 0)
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                        setInteger(MediaFormat.KEY_OPERATING_RATE, plan.targetFps)
+                    }
+                }
+                if (plan.includeLowLatency && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+                }
+                // Always pair KEY_PROFILE with a verified KEY_LEVEL from CodecCapabilities.profileLevels
+                if (plan.verifiedProfileLevel != null) {
+                    setInteger(MediaFormat.KEY_PROFILE, plan.verifiedProfileLevel.profile)
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                        setInteger(MediaFormat.KEY_LEVEL, plan.verifiedProfileLevel.level)
+                    }
+                }
+                if (plan.includeTenBitColorMetadata && Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                    setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT2020)
+                    setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_HLG)
+                    setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_FULL)
+                }
+            }
+        }
+    }
+
+    private data class ConfiguredCodecResult(
+        val codec: MediaCodec,
+        val effectiveConfig: ResolvedVideoEncoderConfig
+    )
 
     private val lock = Any()
     private var encoderThread: HandlerThread? = null
@@ -88,6 +151,8 @@ class HardwareVideoRecorder {
         return h
     }
 
+    fun currentPreparedConfig(): ResolvedVideoEncoderConfig? = synchronized(lock) { preparedConfig }
+
     /**
      * Pre-creates or reuses the PersistentInputSurface matching the session size so
      * Camera2 can include it in the initial CaptureSession output list cleanly.
@@ -117,6 +182,7 @@ class HardwareVideoRecorder {
         noiseReductionAudio: Boolean,
         isTimeLapseMode: Boolean
     ): Result<Surface> = runCatching {
+        val encHandler = ensureEncoderThread()
         synchronized(lock) {
             if (isRecording.get()) {
                 return@runCatching persistentSurface!!
@@ -124,9 +190,9 @@ class HardwareVideoRecorder {
             releaseCodecsOnlyLocked()
 
             val surface = getOrCreatePersistentSurface(config.size.width, config.size.height)
-            val vCodec = createConfiguredVideoCodec(config, surface)
-            videoCodec = vCodec
-            preparedConfig = config
+            val configured = createConfiguredVideoCodec(config, surface, encHandler)
+            videoCodec = configured.codec
+            preparedConfig = configured.effectiveConfig
             includeAudio = enableAudio && hasAudioPermission && !isTimeLapseMode
             isTimeLapse = isTimeLapseMode
 
@@ -137,50 +203,279 @@ class HardwareVideoRecorder {
         }
     }
 
+    private fun buildVideoCodecCallback(): MediaCodec.Callback {
+        return object : MediaCodec.Callback() {
+            override fun onInputBufferAvailable(codec: MediaCodec, index: Int) = Unit
+
+            override fun onOutputFormatChanged(codec: MediaCodec, format: MediaFormat) {
+                if (!isRecording.get()) return
+                handleTrackFormatChanged(isVideo = true, format = format)
+            }
+
+            override fun onOutputBufferAvailable(
+                codec: MediaCodec,
+                index: Int,
+                info: MediaCodec.BufferInfo
+            ) {
+                if (!isRecording.get()) {
+                    runCatching { codec.releaseOutputBuffer(index, false) }
+                    return
+                }
+                val outBuf = try {
+                    codec.getOutputBuffer(index)
+                } catch (_: Exception) {
+                    null
+                }
+                if (outBuf != null && (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0 && info.size > 0) {
+                    val adjPts = normalizeVideoPtsUs(info.presentationTimeUs)
+                    info.presentationTimeUs = adjPts
+                    encodedVideoFrames.incrementAndGet()
+                    writeEncodedSample(isVideo = true, buffer = outBuf, info = info)
+                }
+                try {
+                    codec.releaseOutputBuffer(index, false)
+                } catch (_: Exception) {
+                }
+            }
+
+            override fun onError(codec: MediaCodec, e: MediaCodec.CodecException) {
+                Log.w(TAG, "MediaCodec async error (${e.errorCode}): ${e.message}")
+            }
+        }
+    }
+
+    private fun instantiateVideoEncoder(mimeType: String, preferredCodecName: String?): MediaCodec {
+        if (!preferredCodecName.isNullOrBlank()) {
+            try {
+                return MediaCodec.createByCodecName(preferredCodecName)
+            } catch (_: Exception) {
+            }
+        }
+        return MediaCodec.createEncoderByType(mimeType)
+    }
+
+    private fun buildAttemptPlans(config: ResolvedVideoEncoderConfig): List<Pair<VideoCodecConfigurePlan, String>> {
+        val plans = mutableListOf<Pair<VideoCodecConfigurePlan, String>>()
+
+        // Tier 1: Requested mime/codec with capability-verified profile+level & optional low-latency hints
+        plans += VideoCodecConfigurePlan(
+            mimeType = config.mimeType,
+            preferredCodecName = config.codecName,
+            width = config.size.width,
+            height = config.size.height,
+            targetFps = config.targetFps,
+            bitrateBps = config.bitrateBps,
+            verifiedProfileLevel = null, // resolved against active codec's CodecCapabilities at configure time
+            includeOperatingRate = config.isHardwareAccelerated && config.targetFps >= 60,
+            includeLowLatency = true,
+            includeVbrMode = true,
+            includeTenBitColorMetadata = config.useTenBitProfile
+        ) to "primary-verified"
+
+        // Tier 2: Requested mime/codec with stripped baseline keys (avoids driver BAD_VALUE on profile/latency/operating-rate)
+        plans += VideoCodecConfigurePlan(
+            mimeType = config.mimeType,
+            preferredCodecName = config.codecName,
+            width = config.size.width,
+            height = config.size.height,
+            targetFps = config.targetFps,
+            bitrateBps = config.bitrateBps,
+            verifiedProfileLevel = null,
+            includeOperatingRate = false,
+            includeLowLatency = false,
+            includeVbrMode = false,
+            includeTenBitColorMetadata = false
+        ) to "primary-baseline"
+
+        // Tier 3: Hardware AVC fallback at requested size/fps (handles encoders where HEVC/VP9/AV1 configure fails)
+        if (config.mimeType != MediaFormat.MIMETYPE_VIDEO_AVC) {
+            val avc = VideoEncoderAdvisor.findBestHardwareEncoder(
+                MediaFormat.MIMETYPE_VIDEO_AVC,
+                config.size.width,
+                config.size.height,
+                config.targetFps
+            )
+            plans += VideoCodecConfigurePlan(
+                mimeType = MediaFormat.MIMETYPE_VIDEO_AVC,
+                preferredCodecName = avc?.first?.name,
+                width = config.size.width,
+                height = config.size.height,
+                targetFps = config.targetFps,
+                bitrateBps = VideoEncoderAdvisor.recommendedBitrateBps(
+                    config.size.width,
+                    config.size.height,
+                    config.targetFps,
+                    MediaFormat.MIMETYPE_VIDEO_AVC
+                ),
+                verifiedProfileLevel = null,
+                includeOperatingRate = false,
+                includeLowLatency = false,
+                includeVbrMode = false,
+                includeTenBitColorMetadata = false
+            ) to "avc-baseline"
+        }
+
+        // Tier 4: Safe compatibility AVC fallback (1080p/720p@30fps with aligned dimensions)
+        val safeW = minOf(config.size.width, 1920)
+        val safeH = minOf(config.size.height, 1080)
+        val safeFps = minOf(config.targetFps, 30)
+        plans += VideoCodecConfigurePlan(
+            mimeType = MediaFormat.MIMETYPE_VIDEO_AVC,
+            preferredCodecName = null,
+            width = safeW,
+            height = safeH,
+            targetFps = safeFps,
+            bitrateBps = VideoEncoderAdvisor.recommendedBitrateBps(
+                safeW,
+                safeH,
+                safeFps,
+                MediaFormat.MIMETYPE_VIDEO_AVC
+            ),
+            verifiedProfileLevel = null,
+            includeOperatingRate = false,
+            includeLowLatency = false,
+            includeVbrMode = false,
+            includeTenBitColorMetadata = false
+        ) to "avc-compat-30fps"
+
+        // Tier 5: Universal 720p@30fps AVC baseline
+        plans += VideoCodecConfigurePlan(
+            mimeType = MediaFormat.MIMETYPE_VIDEO_AVC,
+            preferredCodecName = null,
+            width = 1280,
+            height = 720,
+            targetFps = 30,
+            bitrateBps = 10_000_000,
+            verifiedProfileLevel = null,
+            includeOperatingRate = false,
+            includeLowLatency = false,
+            includeVbrMode = false,
+            includeTenBitColorMetadata = false
+        ) to "avc-720p-universal"
+
+        return plans
+    }
+
+    private fun resolveRuntimeValidatedPlan(
+        codec: MediaCodec,
+        rawPlan: VideoCodecConfigurePlan,
+        tierTag: String,
+        useTenBit: Boolean
+    ): VideoCodecConfigurePlan {
+        val codecInfo = runCatching { codec.codecInfo }.getOrNull() ?: return rawPlan
+        val caps = runCatching { codecInfo.getCapabilitiesForType(rawPlan.mimeType) }.getOrNull()
+            ?: return rawPlan
+        val vCaps = caps.videoCapabilities
+
+        var w = rawPlan.width
+        var h = rawPlan.height
+        var fps = rawPlan.targetFps
+        var bitrate = rawPlan.bitrateBps
+
+        if (vCaps != null) {
+            if (!vCaps.isSizeSupported(w, h)) {
+                val aligned = VideoEncoderAdvisor.alignDimensionsForCodec(
+                    width = w,
+                    height = h,
+                    widthAlignment = vCaps.widthAlignment,
+                    heightAlignment = vCaps.heightAlignment,
+                    minWidth = vCaps.supportedWidths.lower,
+                    maxWidth = vCaps.supportedWidths.upper,
+                    minHeight = vCaps.supportedHeights.lower,
+                    maxHeight = vCaps.supportedHeights.upper
+                )
+                w = aligned.width
+                h = aligned.height
+            }
+            if (!vCaps.areSizeAndRateSupported(w, h, fps.toDouble())) {
+                val rates = runCatching { vCaps.getSupportedFrameRatesFor(w, h) }.getOrNull()
+                if (rates != null) {
+                    fps = fps.toDouble().coerceIn(rates.lower.coerceAtLeast(15.0), rates.upper).toInt()
+                } else if (fps > 30) {
+                    fps = 30
+                }
+            }
+            bitrate = bitrate.coerceIn(vCaps.bitrateRange.lower, vCaps.bitrateRange.upper)
+        }
+
+        val profileLevel = if (tierTag == "primary-verified") {
+            VideoEncoderAdvisor.findSupportedProfileLevel(caps, rawPlan.mimeType, useTenBit)
+        } else {
+            null
+        }
+        val lowLatency = rawPlan.includeLowLatency && VideoEncoderAdvisor.supportsLowLatency(caps)
+        val vbrSupported = rawPlan.includeVbrMode && runCatching {
+            caps.encoderCapabilities?.isBitrateModeSupported(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR) == true
+        }.getOrDefault(false)
+
+        return rawPlan.copy(
+            width = w,
+            height = h,
+            targetFps = fps,
+            bitrateBps = bitrate,
+            verifiedProfileLevel = profileLevel,
+            includeLowLatency = lowLatency,
+            includeVbrMode = vbrSupported
+        )
+    }
+
     private fun createConfiguredVideoCodec(
         config: ResolvedVideoEncoderConfig,
-        surface: Surface
-    ): MediaCodec {
-        val format = MediaFormat.createVideoFormat(config.mimeType, config.size.width, config.size.height).apply {
-            setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-            setInteger(MediaFormat.KEY_BIT_RATE, config.bitrateBps)
-            setInteger(MediaFormat.KEY_FRAME_RATE, config.targetFps)
-            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
-            setInteger(MediaFormat.KEY_PRIORITY, 0) // real-time
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                setInteger(MediaFormat.KEY_OPERATING_RATE, config.targetFps)
-            }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
-            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                setInteger(MediaFormat.KEY_LATENCY, 0)
-            }
-            setInteger(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 1_000_000 / config.targetFps.coerceAtLeast(15))
-            if (config.useTenBitProfile && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10)
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                    setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT2020)
-                    setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_HLG)
-                    setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_FULL)
-                }
-            } else if (config.mimeType == MediaFormat.MIMETYPE_VIDEO_AVC && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileHigh)
-            }
-        }
+        surface: Surface,
+        encHandler: Handler
+    ): ConfiguredCodecResult {
+        val plans = buildAttemptPlans(config)
+        var lastError: Throwable? = null
 
-        val codec = if (!config.codecName.isNullOrBlank()) {
+        for ((rawPlan, tierTag) in plans) {
+            var codec: MediaCodec? = null
             try {
-                MediaCodec.createByCodecName(config.codecName)
-            } catch (_: Exception) {
-                MediaCodec.createEncoderByType(config.mimeType)
+                codec = instantiateVideoEncoder(rawPlan.mimeType, rawPlan.preferredCodecName)
+                val validatedPlan = resolveRuntimeValidatedPlan(
+                    codec = codec,
+                    rawPlan = rawPlan,
+                    tierTag = tierTag,
+                    useTenBit = config.useTenBitProfile && rawPlan.includeTenBitColorMetadata
+                )
+                val format = buildMediaFormatForPlan(validatedPlan)
+
+                // MUST register MediaCodec.Callback BEFORE configure() in Uninitialized state
+                codec.setCallback(buildVideoCodecCallback(), encHandler)
+                codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                codec.setInputSurface(surface)
+
+                val actualInfo = runCatching { codec.codecInfo }.getOrNull()
+                val isHw = actualInfo?.let { VideoEncoderAdvisor.isCodecHardwareAccelerated(it) }
+                    ?: config.isHardwareAccelerated
+                val effectiveConfig = config.copy(
+                    mimeType = validatedPlan.mimeType,
+                    codecName = actualInfo?.name ?: rawPlan.preferredCodecName ?: config.codecName,
+                    isHardwareAccelerated = isHw,
+                    size = Size(validatedPlan.width, validatedPlan.height),
+                    targetFps = validatedPlan.targetFps,
+                    fpsRange = Range(validatedPlan.targetFps, validatedPlan.targetFps),
+                    bitrateBps = validatedPlan.bitrateBps,
+                    useTenBitProfile = validatedPlan.includeTenBitColorMetadata &&
+                        validatedPlan.verifiedProfileLevel != null
+                )
+                if (tierTag != "primary-verified") {
+                    Log.i(TAG, "Video encoder configured via fallback tier '$tierTag': ${effectiveConfig.codecName} ${validatedPlan.width}x${validatedPlan.height}@${validatedPlan.targetFps}fps")
+                }
+                return ConfiguredCodecResult(codec, effectiveConfig)
+            } catch (t: Throwable) {
+                lastError = t
+                Log.w(TAG, "Video MediaCodec configure tier '$tierTag' failed (${rawPlan.mimeType} ${rawPlan.width}x${rawPlan.height}@${rawPlan.targetFps}fps): ${t.message}")
+                if (codec != null) {
+                    runCatching { codec.reset() }
+                    runCatching { codec.release() }
+                }
             }
-        } else {
-            MediaCodec.createEncoderByType(config.mimeType)
         }
 
-        codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-        codec.setInputSurface(surface)
-        return codec
+        throw IllegalStateException(
+            "Unable to configure any video MediaCodec encoder (${config.mimeType} ${config.size.width}x${config.size.height}@${config.targetFps}fps)",
+            lastError
+        )
     }
 
     @SuppressLint("MissingPermission")
@@ -209,13 +504,31 @@ class HardwareVideoRecorder {
             return
         }
 
-        val aFormat = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, sampleRate, 1).apply {
-            setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
-            setInteger(MediaFormat.KEY_BIT_RATE, 192_000)
-            setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, minBuf)
+        val aCodec = try {
+            val aFormat = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, sampleRate, 1).apply {
+                setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
+                setInteger(MediaFormat.KEY_BIT_RATE, 192_000)
+            }
+            MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC).apply {
+                configure(aFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "Primary AAC configure failed, retrying baseline: ${t.message}")
+            runCatching {
+                val fallbackFormat = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, sampleRate, 1).apply {
+                    setInteger(MediaFormat.KEY_BIT_RATE, 128_000)
+                }
+                MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC).apply {
+                    configure(fallbackFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                }
+            }.getOrNull()
         }
-        val aCodec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC)
-        aCodec.configure(aFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+
+        if (aCodec == null) {
+            runCatching { rec.release() }
+            includeAudio = false
+            return
+        }
 
         audioRecord = rec
         audioCodec = aCodec
@@ -233,11 +546,18 @@ class HardwareVideoRecorder {
         val encHandler = ensureEncoderThread()
         synchronized(lock) {
             if (isRecording.get()) return@runCatching
-            if (videoCodec == null || preparedConfig != config) {
+            val existingCfg = preparedConfig
+            val needsPrepare = videoCodec == null ||
+                existingCfg == null ||
+                existingCfg.size != config.size ||
+                existingCfg.targetFps != config.targetFps ||
+                existingCfg.mimeType != config.mimeType
+            if (needsPrepare) {
                 releaseCodecsOnlyLocked()
                 val surface = getOrCreatePersistentSurface(config.size.width, config.size.height)
-                videoCodec = createConfiguredVideoCodec(config, surface)
-                preparedConfig = config
+                val configured = createConfiguredVideoCodec(config, surface, encHandler)
+                videoCodec = configured.codec
+                preparedConfig = configured.effectiveConfig
                 includeAudio = enableAudio && hasAudioPermission && !isTimeLapseMode
                 isTimeLapse = isTimeLapseMode
                 if (includeAudio) {
@@ -246,7 +566,8 @@ class HardwareVideoRecorder {
             }
 
             val vCodec = videoCodec ?: error("Video codec not initialized")
-            val muxerFormat = if (config.isWebm && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val activeCfg = preparedConfig ?: config
+            val muxerFormat = if (activeCfg.isWebm && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 MediaMuxer.OutputFormat.MUXER_OUTPUT_WEBM
             } else {
                 MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4
@@ -265,38 +586,7 @@ class HardwareVideoRecorder {
             firstAudioPtsUs.set(-1L)
             startRecordingRealtimeMs = SystemClock.elapsedRealtime()
 
-            vCodec.setCallback(object : MediaCodec.Callback() {
-                override fun onInputBufferAvailable(codec: MediaCodec, index: Int) = Unit
-
-                override fun onOutputFormatChanged(codec: MediaCodec, format: MediaFormat) {
-                    handleTrackFormatChanged(isVideo = true, format = format)
-                }
-
-                override fun onOutputBufferAvailable(
-                    codec: MediaCodec,
-                    index: Int,
-                    info: MediaCodec.BufferInfo
-                ) {
-                    val outBuf = try {
-                        codec.getOutputBuffer(index)
-                    } catch (_: Exception) {
-                        null
-                    }
-                    if (outBuf != null && (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0 && info.size > 0) {
-                        val adjPts = normalizeVideoPtsUs(info.presentationTimeUs)
-                        info.presentationTimeUs = adjPts
-                        encodedVideoFrames.incrementAndGet()
-                        writeEncodedSample(isVideo = true, buffer = outBuf, info = info)
-                    }
-                    try {
-                        codec.releaseOutputBuffer(index, false)
-                    } catch (_: Exception) {
-                    }
-                }
-
-                override fun onError(codec: MediaCodec, e: MediaCodec.CodecException) = Unit
-            }, encHandler)
-
+            // Callback was already registered BEFORE configure() inside createConfiguredVideoCodec
             isRecording.set(true)
             vCodec.start()
 

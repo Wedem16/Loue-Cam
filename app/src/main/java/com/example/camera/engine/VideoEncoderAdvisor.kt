@@ -13,6 +13,11 @@ import com.example.camera.model.VideoBitrateOption
 import com.example.camera.model.VideoFormatOption
 import kotlin.math.roundToInt
 
+data class VerifiedProfileLevel(
+    val profile: Int,
+    val level: Int
+)
+
 data class ResolvedVideoEncoderConfig(
     val mimeType: String,
     val codecName: String?,
@@ -141,7 +146,7 @@ object VideoEncoderAdvisor {
         }
 
         // Verify encoder VideoCapabilities supports chosenSize @ chosenFps
-        val videoCaps = encoderPair?.first?.let { codec ->
+        var videoCaps = encoderPair?.first?.let { codec ->
             runCatching { codec.getCapabilitiesForType(resolvedMime).videoCapabilities }.getOrNull()
         }
         if (videoCaps != null && !videoCaps.areSizeAndRateSupported(chosenSize.width, chosenSize.height, chosenFps.toDouble())) {
@@ -163,7 +168,17 @@ object VideoEncoderAdvisor {
                 if (avc != null && avcCaps?.areSizeAndRateSupported(chosenSize.width, chosenSize.height, chosenFps.toDouble()) == true) {
                     encoderPair = avc
                     resolvedMime = MediaFormat.MIMETYPE_VIDEO_AVC
+                    videoCaps = avcCaps
                 }
+            }
+        }
+
+        // Ensure chosenSize is strictly supported/aligned for VideoCapabilities so MediaCodec::configure never fails BAD_VALUE
+        if (videoCaps != null && !videoCaps.isSizeSupported(chosenSize.width, chosenSize.height)) {
+            chosenSize = selectSupportedVideoSizeForCaps(videoCaps, chosenSize, info.supportedVideoSizes)
+            val fallbackRates = runCatching { videoCaps.getSupportedFrameRatesFor(chosenSize.width, chosenSize.height) }.getOrNull()
+            if (fallbackRates != null && chosenFps.toDouble() > fallbackRates.upper) {
+                chosenFps = fallbackRates.upper.toInt().coerceIn(15, 60)
             }
         }
 
@@ -181,6 +196,18 @@ object VideoEncoderAdvisor {
             rawBitrate.coerceIn(range.lower, range.upper)
         } ?: rawBitrate
 
+        val codecCaps = encoderPair?.first?.let { codec ->
+            runCatching { codec.getCapabilitiesForType(resolvedMime) }.getOrNull()
+        }
+        val allowTenBit = hasActiveTenBitDynamicProfile &&
+            resolvedMime == MediaFormat.MIMETYPE_VIDEO_HEVC &&
+            desiredFormat.isHdr10Bit &&
+            findSupportedProfileLevel(
+                codecCaps,
+                resolvedMime,
+                useTenBitProfile = true
+            ) != null
+
         return ResolvedVideoEncoderConfig(
             mimeType = resolvedMime,
             codecName = encoderPair?.first?.name,
@@ -189,11 +216,128 @@ object VideoEncoderAdvisor {
             targetFps = chosenFps,
             fpsRange = selectedRange,
             bitrateBps = clampedBitrate,
-            useTenBitProfile = hasActiveTenBitDynamicProfile &&
-                resolvedMime == MediaFormat.MIMETYPE_VIDEO_HEVC &&
-                desiredFormat.isHdr10Bit,
+            useTenBitProfile = allowTenBit,
             isWebm = wantsVp9,
             downgradeNote = downgradeNote
+        )
+    }
+
+    internal fun findSupportedProfileLevel(
+        codecCaps: MediaCodecInfo.CodecCapabilities?,
+        mimeType: String,
+        useTenBitProfile: Boolean
+    ): VerifiedProfileLevel? {
+        if (codecCaps == null) return null
+        val levels = codecCaps.profileLevels ?: return null
+        if (levels.isEmpty()) return null
+
+        val preferredProfiles: List<Int> = when {
+            useTenBitProfile && mimeType == MediaFormat.MIMETYPE_VIDEO_HEVC && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O -> {
+                listOfNotNull(
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10HDR10Plus else null,
+                    MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10HDR10,
+                    MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10
+                )
+            }
+            mimeType == MediaFormat.MIMETYPE_VIDEO_HEVC -> {
+                listOf(MediaCodecInfo.CodecProfileLevel.HEVCProfileMain)
+            }
+            mimeType == MediaFormat.MIMETYPE_VIDEO_AVC -> {
+                listOf(
+                    MediaCodecInfo.CodecProfileLevel.AVCProfileHigh,
+                    MediaCodecInfo.CodecProfileLevel.AVCProfileMain,
+                    MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline
+                )
+            }
+            else -> emptyList()
+        }
+
+        for (targetProfile in preferredProfiles) {
+            val best = levels.filter { it.profile == targetProfile && it.level > 0 }
+                .maxByOrNull { it.level }
+            if (best != null) {
+                return VerifiedProfileLevel(profile = best.profile, level = best.level)
+            }
+        }
+        return null
+    }
+
+    internal fun supportsLowLatency(codecCaps: MediaCodecInfo.CodecCapabilities?): Boolean {
+        if (codecCaps == null) return false
+        return Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
+            runCatching { codecCaps.isFeatureSupported(MediaCodecInfo.CodecCapabilities.FEATURE_LowLatency) }
+                .getOrDefault(false)
+    }
+
+    internal fun alignDimensionsForCodec(
+        width: Int,
+        height: Int,
+        widthAlignment: Int,
+        heightAlignment: Int,
+        minWidth: Int,
+        maxWidth: Int,
+        minHeight: Int,
+        maxHeight: Int
+    ): Size {
+        val wAlign = widthAlignment.coerceAtLeast(2)
+        val hAlign = heightAlignment.coerceAtLeast(2)
+        val safeMinW = minWidth.coerceAtLeast(wAlign)
+        val safeMaxW = maxWidth.coerceAtLeast(safeMinW)
+        val safeMinH = minHeight.coerceAtLeast(hAlign)
+        val safeMaxH = maxHeight.coerceAtLeast(safeMinH)
+
+        val clampedW = width.coerceIn(safeMinW, safeMaxW)
+        val clampedH = height.coerceIn(safeMinH, safeMaxH)
+        var alignedW = (clampedW / wAlign) * wAlign
+        if (alignedW < safeMinW) {
+            alignedW = ((safeMinW + wAlign - 1) / wAlign) * wAlign
+        }
+        var alignedH = (clampedH / hAlign) * hAlign
+        if (alignedH < safeMinH) {
+            alignedH = ((safeMinH + hAlign - 1) / hAlign) * hAlign
+        }
+        return Size(alignedW.coerceIn(safeMinW, safeMaxW), alignedH.coerceIn(safeMinH, safeMaxH))
+    }
+
+    private fun selectSupportedVideoSizeForCaps(
+        videoCaps: MediaCodecInfo.VideoCapabilities,
+        target: Size,
+        cameraSizes: List<Size>
+    ): Size {
+        val candidates = buildList {
+            add(target)
+            addAll(cameraSizes.sortedByDescending { it.width * it.height })
+            add(Size(1920, 1080))
+            add(Size(1280, 720))
+            add(Size(640, 480))
+        }
+        for (cand in candidates) {
+            if (videoCaps.isSizeSupported(cand.width, cand.height)) {
+                return cand
+            }
+            val aligned = alignDimensionsForCodec(
+                width = cand.width,
+                height = cand.height,
+                widthAlignment = videoCaps.widthAlignment,
+                heightAlignment = videoCaps.heightAlignment,
+                minWidth = videoCaps.supportedWidths.lower,
+                maxWidth = videoCaps.supportedWidths.upper,
+                minHeight = videoCaps.supportedHeights.lower,
+                maxHeight = videoCaps.supportedHeights.upper
+            )
+            if (videoCaps.isSizeSupported(aligned.width, aligned.height)) {
+                return aligned
+            }
+        }
+        return alignDimensionsForCodec(
+            width = target.width,
+            height = target.height,
+            widthAlignment = videoCaps.widthAlignment,
+            heightAlignment = videoCaps.heightAlignment,
+            minWidth = videoCaps.supportedWidths.lower,
+            maxWidth = videoCaps.supportedWidths.upper,
+            minHeight = videoCaps.supportedHeights.lower,
+            maxHeight = videoCaps.supportedHeights.upper
         )
     }
 
