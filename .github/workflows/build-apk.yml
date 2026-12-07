@@ -40,24 +40,38 @@ jobs:
           SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
           echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
           echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
-          SDKMANAGER="$(command -v sdkmanager || find "$SDK_ROOT/cmdline-tools" -name sdkmanager -type f 2>/dev/null | sort -V | tail -n 1)"
+          SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -name sdkmanager -type f 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [ -z "$SDKMANAGER" ]; then
+            SDKMANAGER="$(command -v sdkmanager || true)"
+          fi
           if [ -z "$SDKMANAGER" ]; then
             echo "::error::Could not locate sdkmanager under $SDK_ROOT"
             exit 1
           fi
-          yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses > /dev/null 2>&1 || true
-          "$SDKMANAGER" --sdk_root="$SDK_ROOT" "platform-tools" "build-tools;36.0.0" || true
-          "$SDKMANAGER" --sdk_root="$SDK_ROOT" "platforms;android-37.0" || \
-            "$SDKMANAGER" --sdk_root="$SDK_ROOT" --channel=3 "platforms;android-37.0" || \
-            "$SDKMANAGER" --sdk_root="$SDK_ROOT" "platforms;android-37" || \
-            "$SDKMANAGER" --sdk_root="$SDK_ROOT" --channel=3 "platforms;android-37" || true
-          yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses > /dev/null 2>&1 || true
+          echo "Using sdkmanager: $SDKMANAGER"
+          accept_licenses() {
+            (yes || true) | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses > /dev/null 2>&1 || true
+            (yes || true) | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --channel=3 --licenses > /dev/null 2>&1 || true
+          }
+          accept_licenses
+          (yes || true) | "$SDKMANAGER" --sdk_root="$SDK_ROOT" "platform-tools" "build-tools;36.0.0" || true
+          if [ ! -x "$SDK_ROOT/build-tools/36.0.0/aapt2" ]; then
+            (yes || true) | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --install "build-tools;36.0.0"
+          fi
+          if ! ls "$SDK_ROOT/platforms/android-37"*/android.jar >/dev/null 2>&1; then
+            (yes || true) | "$SDKMANAGER" --sdk_root="$SDK_ROOT" "platforms;android-37.0" || \
+              (yes || true) | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --channel=3 "platforms;android-37.0" || \
+              (yes || true) | "$SDKMANAGER" --sdk_root="$SDK_ROOT" "platforms;android-37" || \
+              (yes || true) | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --channel=3 "platforms;android-37" || true
+          fi
+          accept_licenses
           echo "Installed platforms:"
           ls -la "$SDK_ROOT/platforms"
           echo "Installed build-tools:"
           ls -la "$SDK_ROOT/build-tools"
-          if ! ls -d "$SDK_ROOT/platforms/android-37"* >/dev/null 2>&1; then
-            echo "::error::Android 37 platform SDK failed to install in $SDK_ROOT/platforms"
+          if ! ls "$SDK_ROOT/platforms/android-37"*/android.jar >/dev/null 2>&1; then
+            echo "::error::Android 37 platform SDK (android.jar) failed to install in $SDK_ROOT/platforms"
+            "$SDKMANAGER" --sdk_root="$SDK_ROOT" --list --channel=3 | grep -E "platforms;android-3[67]|build-tools;3[67]" || true
             exit 1
           fi
 
@@ -66,35 +80,54 @@ jobs:
         with:
           gradle-version: '9.3.1'
 
-      - name: Prepare debug keystore
+      - name: Prepare debug keystore and env
         if: ${{ github.event_name != 'workflow_dispatch' || inputs.build_type == 'debug' || inputs.build_type == 'both' }}
         run: |
-          if [ ! -f debug.keystore ]; then
-            if [ -f debug.keystore.base64 ]; then
-              base64 -d debug.keystore.base64 > debug.keystore
+          if [ ! -f debug.keystore ] && [ -f debug.keystore.base64 ]; then
+            base64 -d debug.keystore.base64 > debug.keystore || rm -f debug.keystore
+          fi
+          if [ ! -f debug.keystore ] || ! keytool -list -keystore debug.keystore -storepass android >/dev/null 2>&1; then
+            rm -f debug.keystore
+            keytool -genkeypair -v \
+              -keystore debug.keystore \
+              -storepass android \
+              -alias androiddebugkey \
+              -keypass android \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
+          fi
+          if [ ! -f .env ]; then
+            if [ -f .env.example ]; then
+              cp .env.example .env
             else
-              keytool -genkeypair -v \
-                -keystore debug.keystore \
-                -storepass android \
-                -alias androiddebugkey \
-                -keypass android \
-                -keyalg RSA \
-                -keysize 2048 \
-                -validity 10000 \
-                -dname "CN=Android Debug,O=Android,C=US"
+              touch .env
             fi
           fi
 
       - name: Build Debug APK
         if: ${{ github.event_name != 'workflow_dispatch' || inputs.build_type == 'debug' || inputs.build_type == 'both' }}
         run: |
+          set +e
           gradle assembleDebug \
             --no-daemon \
             --no-configuration-cache \
             --max-workers=2 \
-            -Dorg.gradle.jvmargs="-Xmx3g -XX:MaxMetaspaceSize=768m -Dfile.encoding=UTF-8" \
+            -Dorg.gradle.jvmargs="-Xmx3584m -XX:MaxMetaspaceSize=1536m -Dfile.encoding=UTF-8" \
             --console=plain \
-            --stacktrace
+            --stacktrace > /tmp/gradle-debug.log 2>&1
+          RC=$?
+          set -e
+          cat /tmp/gradle-debug.log
+          if [ "$RC" -ne 0 ]; then
+            echo ""
+            echo "================ GRADLE FAILURE SUMMARY ================"
+            awk '/\* What went wrong:/,/\* Try:/' /tmp/gradle-debug.log || true
+            echo "---------------- ROOT CAUSE LINES ----------------"
+            grep -E "^(FAILURE:|> Task .*: FAILED|e: |Execution failed|Caused by:)" /tmp/gradle-debug.log | head -n 40 || true
+            exit "$RC"
+          fi
 
       - name: Verify Debug APK integrity
         if: ${{ github.event_name != 'workflow_dispatch' || inputs.build_type == 'debug' || inputs.build_type == 'both' }}
@@ -144,13 +177,32 @@ jobs:
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
           echo "$RELEASE_KEYSTORE_BASE64" | base64 -d > my-upload-key.jks
+          if [ ! -f .env ]; then
+            if [ -f .env.example ]; then
+              cp .env.example .env
+            else
+              touch .env
+            fi
+          fi
+          set +e
           gradle assembleRelease \
             --no-daemon \
             --no-configuration-cache \
             --max-workers=2 \
-            -Dorg.gradle.jvmargs="-Xmx3g -XX:MaxMetaspaceSize=768m -Dfile.encoding=UTF-8" \
+            -Dorg.gradle.jvmargs="-Xmx3584m -XX:MaxMetaspaceSize=1536m -Dfile.encoding=UTF-8" \
             --console=plain \
-            --stacktrace
+            --stacktrace > /tmp/gradle-release.log 2>&1
+          RC=$?
+          set -e
+          cat /tmp/gradle-release.log
+          if [ "$RC" -ne 0 ]; then
+            echo ""
+            echo "================ GRADLE FAILURE SUMMARY ================"
+            awk '/\* What went wrong:/,/\* Try:/' /tmp/gradle-release.log || true
+            echo "---------------- ROOT CAUSE LINES ----------------"
+            grep -E "^(FAILURE:|> Task .*: FAILED|e: |Execution failed|Caused by:)" /tmp/gradle-release.log | head -n 40 || true
+            exit "$RC"
+          fi
 
       - name: Verify Release APK integrity
         if: ${{ steps.release_signing.outputs.ready == 'true' && ((github.event_name == 'workflow_dispatch' && (inputs.build_type == 'release' || inputs.build_type == 'both')) || github.event_name == 'push') }}
