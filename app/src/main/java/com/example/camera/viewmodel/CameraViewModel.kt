@@ -1404,10 +1404,12 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     ) {
         _uiState.update { it.copy(processingBannerText = "AI Imaging Engine Analyzing Scene...") }
 
+        val maxMem = Runtime.getRuntime().maxMemory()
+        val fullDecodeEdge = if (maxMem in 1L..268_435_456L) 2880 else 4608
         val sourceBitmap = GeminiPhotoEnhancer.decodeScaledOrientedBitmap(
             context = getApplication(),
             uri = sourceUri,
-            maxEdgePx = 2400
+            maxEdgePx = fullDecodeEdge
         )
         if (sourceBitmap == null) {
             _uiState.update { it.copy(processingBannerText = null) }

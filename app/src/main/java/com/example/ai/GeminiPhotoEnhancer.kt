@@ -265,7 +265,7 @@ object GeminiPhotoEnhancer {
             PhotoFormatOption.JPEG_STANDARD,
             PhotoFormatOption.RAW_DNG,
             PhotoFormatOption.RAW_PLUS_JPEG -> {
-                bitmap.compress(Bitmap.CompressFormat.JPEG, 95, out)
+                bitmap.compress(Bitmap.CompressFormat.JPEG, 98, out)
                 Triple(out.toByteArray(), "image/jpeg", "jpg")
             }
         }

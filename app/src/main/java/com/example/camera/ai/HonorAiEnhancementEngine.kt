@@ -52,7 +52,8 @@ object HonorAiEnhancementEngine {
     private const val DETAIL_MODEL_ASSET = "models/honor_detail_restore_net.onnx"
     private const val ESPCN_MODEL_ASSET = "models/honor_espcn_x2.onnx"
 
-    private const val MAX_WORKING_EDGE_PX = 2400
+    private const val MAX_WORKING_EDGE_PX = 4608
+    private const val LOW_HEAP_WORKING_EDGE_PX = 2880
     private const val MAX_UPSCALE_SOURCE_EDGE_PX = 1280
 
     private val sessionMutex = Mutex()
@@ -71,7 +72,7 @@ object HonorAiEnhancementEngine {
         runCatching {
             val startMs = SystemClock.elapsedRealtime()
             val maxMem = Runtime.getRuntime().maxMemory()
-            val safeMaxEdge = if (maxMem in 1L..268_435_456L) 1600 else MAX_WORKING_EDGE_PX
+            val safeMaxEdge = if (maxMem in 1L..268_435_456L) LOW_HEAP_WORKING_EDGE_PX else MAX_WORKING_EDGE_PX
             val workingInput = constrainMaxEdge(sourceBitmap, safeMaxEdge)
 
             ensureSessionsLoaded(context.applicationContext)
@@ -86,11 +87,11 @@ object HonorAiEnhancementEngine {
                 (forceUpscaleIfEligible || digitalZoomApplied >= 1.45f || longestEdge < 1080)
 
             val restoredBitmap = if (shouldUpscale2x) {
-                runTiledEspcn2x(workingInput, portraitProtected = isPortraitProtected)
+                runTiledEspcn2x(workingInput)
             } else {
                 runTiledDetailRestore(
                     src = workingInput,
-                    clarityStrength = scenePrediction.clarity,
+                    isp = scenePrediction,
                     portraitProtected = isPortraitProtected
                 )
             }
@@ -182,9 +183,14 @@ object HonorAiEnhancementEngine {
         }
     }
 
+    /**
+     * Memory-safe strip-accumulated tiled ONNX detail restore & edge-preserving crispness pass.
+     * Avoids allocating 4 full-frame FloatArrays (~200MB at 12.6MP) by only buffering one active
+     * tile row strip (<= 256 rows) and writing completed rows directly to the output Bitmap.
+     */
     private fun runTiledDetailRestore(
         src: Bitmap,
-        clarityStrength: Float,
+        isp: HonorSceneIspPrediction,
         portraitProtected: Boolean
     ): Bitmap {
         val session = detailSession ?: return src
@@ -193,21 +199,36 @@ object HonorAiEnhancementEngine {
         val srcPixels = IntArray(w * h)
         src.getPixels(srcPixels, 0, w, 0, 0, w, h)
 
-        val accR = FloatArray(w * h)
-        val accG = FloatArray(w * h)
-        val accB = FloatArray(w * h)
-        val accW = FloatArray(w * h)
-
         val tileSize = 256
         val overlap = 16
         val step = tileSize - overlap * 2
 
-        // Portrait keeps detail blend natural without harsh sharpening
-        val netBlend = if (portraitProtected) {
-            0.68f
-        } else {
-            (0.75f + clarityStrength * 0.22f).coerceIn(0.68f, 0.96f)
+        val stripCapacity = w * tileSize
+        val stripR = FloatArray(stripCapacity)
+        val stripG = FloatArray(stripCapacity)
+        val stripB = FloatArray(stripCapacity)
+        val stripW = FloatArray(stripCapacity)
+
+        val isNightScene = isp.scene == HonorAiScene.NIGHT
+        val smoothBlend = when {
+            isNightScene -> 0.78f
+            portraitProtected -> 0.56f
+            else -> 0.54f
         }
+        val edgeBlend = when {
+            isNightScene -> 0.42f
+            portraitProtected -> 0.30f
+            else -> 0.24f
+        }
+        val crispGain = when {
+            isNightScene -> 0.10f
+            portraitProtected -> 0.12f
+            else -> (0.20f + isp.clarity * 0.14f).coerceIn(0.18f, 0.30f)
+        }
+
+        val outBitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        val rowOut = IntArray(w)
+        val inv255 = 1f / 255f
 
         var y0 = 0
         while (y0 < h) {
@@ -224,53 +245,125 @@ object HonorAiEnhancementEngine {
                 val planeSize = tw * th
                 for (ty in 0 until th) {
                     val wy = featherWeight(ty, th, y0 > 0, y1 < h, overlap)
-                    val dstRow = (y0 + ty) * w
-                    val srcRow = ty * tw
+                    val imgY = y0 + ty
+                    val pixRow = imgY * w
+                    val stripRow = ty * w
+                    val tileRow = ty * tw
+                    val ym1 = max(0, imgY - 1) * w
+                    val yp1 = min(h - 1, imgY + 1) * w
+
                     for (tx in 0 until tw) {
                         val wx = featherWeight(tx, tw, x0 > 0, x1 < w, overlap)
                         val weight = wx * wy
-                        val pIdx = dstRow + (x0 + tx)
-                        val tIdx = srcRow + tx
+                        val imgX = x0 + tx
+                        val pIdx = pixRow + imgX
+                        val sIdx = stripRow + imgX
+                        val tIdx = tileRow + tx
 
                         val orig = srcPixels[pIdx]
-                        val inR = ((orig ushr 16) and 0xFF) / 255f
-                        val inG = ((orig ushr 8) and 0xFF) / 255f
-                        val inB = (orig and 0xFF) / 255f
+                        val inR = ((orig ushr 16) and 0xFF) * inv255
+                        val inG = ((orig ushr 8) and 0xFF) * inv255
+                        val inB = (orig and 0xFF) * inv255
+
+                        // Measure local edge detail so crisp foliage/grass/text stays native 4K sharp
+                        val xm1 = max(0, imgX - 1)
+                        val xp1 = min(w - 1, imgX + 1)
+                        val inLum = 0.299f * inR + 0.587f * inG + 0.114f * inB
+                        val nTop = packedLuma(srcPixels[ym1 + imgX])
+                        val nBot = packedLuma(srcPixels[yp1 + imgX])
+                        val nLft = packedLuma(srcPixels[pixRow + xm1])
+                        val nRgt = packedLuma(srcPixels[pixRow + xp1])
+                        val detailDelta = abs(inLum - 0.25f * (nTop + nBot + nLft + nRgt))
+                        val detailMask = ((detailDelta - 0.010f) / 0.055f).coerceIn(0f, 1f)
+                        val adaptiveBlend = smoothBlend + (edgeBlend - smoothBlend) * detailMask
 
                         val nnR = tileOut[tIdx]
                         val nnG = tileOut[planeSize + tIdx]
                         val nnB = tileOut[planeSize * 2 + tIdx]
 
-                        accR[pIdx] += (inR + (nnR - inR) * netBlend) * weight
-                        accG[pIdx] += (inG + (nnG - inG) * netBlend) * weight
-                        accB[pIdx] += (inB + (nnB - inB) * netBlend) * weight
-                        accW[pIdx] += weight
+                        stripR[sIdx] += (inR + (nnR - inR) * adaptiveBlend) * weight
+                        stripG[sIdx] += (inG + (nnG - inG) * adaptiveBlend) * weight
+                        stripB[sIdx] += (inB + (nnB - inB) * adaptiveBlend) * weight
+                        stripW[sIdx] += weight
                     }
                 }
                 if (x1 >= w) break
                 x0 += step
             }
+
+            val doneRows = if (y1 >= h) th else step
+            for (ty in 0 until doneRows) {
+                val imgY = y0 + ty
+                val stripRow = ty * w
+                val pixRow = imgY * w
+                val ym1 = max(0, imgY - 1) * w
+                val yp1 = min(h - 1, imgY + 1) * w
+
+                for (x in 0 until w) {
+                    val sIdx = stripRow + x
+                    val invW = if (stripW[sIdx] > 1e-6f) 1f / stripW[sIdx] else 1f
+                    var r = (stripR[sIdx] * invW).coerceIn(0f, 1f)
+                    var g = (stripG[sIdx] * invW).coerceIn(0f, 1f)
+                    var b = (stripB[sIdx] * invW).coerceIn(0f, 1f)
+
+                    // Halo-free optical 4K micro-detail recovery on textured non-skin regions
+                    if (crispGain > 0.01f && x > 0 && x < w - 1 && imgY > 0 && imgY < h - 1) {
+                        val orig = srcPixels[pixRow + x]
+                        val oR = ((orig ushr 16) and 0xFF) * inv255
+                        val oG = ((orig ushr 8) and 0xFF) * inv255
+                        val oB = (orig and 0xFF) * inv255
+                        val skinAtten = if (portraitProtected) 1f - 0.80f * computeSkinLikelihood(oR, oG, oB) else 1f
+                        val oLum = 0.299f * oR + 0.587f * oG + 0.114f * oB
+                        val avg4 = 0.25f * (
+                            packedLuma(srcPixels[ym1 + x]) +
+                                packedLuma(srcPixels[yp1 + x]) +
+                                packedLuma(srcPixels[pixRow + x - 1]) +
+                                packedLuma(srcPixels[pixRow + x + 1])
+                            )
+                        val hp = oLum - avg4
+                        if (abs(hp) > 0.008f) {
+                            val clampedHp = hp.coerceIn(-0.055f, 0.055f)
+                            val delta = clampedHp * crispGain * skinAtten
+                            r = (r + delta).coerceIn(0f, 1f)
+                            g = (g + delta).coerceIn(0f, 1f)
+                            b = (b + delta).coerceIn(0f, 1f)
+                        }
+                    }
+
+                    val ir = (r * 255f + 0.5f).toInt().coerceIn(0, 255)
+                    val ig = (g * 255f + 0.5f).toInt().coerceIn(0, 255)
+                    val ib = (b * 255f + 0.5f).toInt().coerceIn(0, 255)
+                    rowOut[x] = (0xFF shl 24) or (ir shl 16) or (ig shl 8) or ib
+                }
+                outBitmap.setPixels(rowOut, 0, w, 0, imgY, w, 1)
+            }
+
             if (y1 >= h) break
+            val carryRows = th - step
+            if (carryRows > 0) {
+                val srcStart = step * w
+                val copyCount = carryRows * w
+                System.arraycopy(stripR, srcStart, stripR, 0, copyCount)
+                System.arraycopy(stripG, srcStart, stripG, 0, copyCount)
+                System.arraycopy(stripB, srcStart, stripB, 0, copyCount)
+                System.arraycopy(stripW, srcStart, stripW, 0, copyCount)
+                stripR.fill(0f, copyCount, stripCapacity)
+                stripG.fill(0f, copyCount, stripCapacity)
+                stripB.fill(0f, copyCount, stripCapacity)
+                stripW.fill(0f, copyCount, stripCapacity)
+            } else {
+                stripR.fill(0f)
+                stripG.fill(0f)
+                stripB.fill(0f)
+                stripW.fill(0f)
+            }
             y0 += step
         }
 
-        val outPixels = IntArray(w * h)
-        for (i in outPixels.indices) {
-            val invW = if (accW[i] > 1e-6f) 1f / accW[i] else 1f
-            val r = (accR[i] * invW * 255f + 0.5f).toInt().coerceIn(0, 255)
-            val g = (accG[i] * invW * 255f + 0.5f).toInt().coerceIn(0, 255)
-            val b = (accB[i] * invW * 255f + 0.5f).toInt().coerceIn(0, 255)
-            outPixels[i] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
-        }
-        return Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).apply {
-            setPixels(outPixels, 0, w, 0, 0, w, h)
-        }
+        return outBitmap
     }
 
-    private fun runTiledEspcn2x(
-        src: Bitmap,
-        portraitProtected: Boolean
-    ): Bitmap {
+    private fun runTiledEspcn2x(src: Bitmap): Bitmap {
         val session = espcnSession ?: return Bitmap.createScaledBitmap(src, src.width * 2, src.height * 2, true)
         val w = src.width
         val h = src.height
@@ -279,19 +372,26 @@ object HonorAiEnhancementEngine {
         val srcPixels = IntArray(w * h)
         src.getPixels(srcPixels, 0, w, 0, 0, w, h)
 
-        val accR = FloatArray(outW * outH)
-        val accG = FloatArray(outW * outH)
-        val accB = FloatArray(outW * outH)
-        val accW = FloatArray(outW * outH)
-
         val tileSize = 160
         val overlap = 12
         val step = tileSize - overlap * 2
+        val srTileH = tileSize * 2
+        val srStep = step * 2
+
+        val stripCapacity = outW * srTileH
+        val stripR = FloatArray(stripCapacity)
+        val stripG = FloatArray(stripCapacity)
+        val stripB = FloatArray(stripCapacity)
+        val stripW = FloatArray(stripCapacity)
+
+        val outBitmap = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
+        val rowOut = IntArray(outW)
 
         var y0 = 0
         while (y0 < h) {
             val y1 = min(h, y0 + tileSize)
             val th = y1 - y0
+            val srTh = th * 2
             var x0 = 0
             while (x0 < w) {
                 val x1 = min(w, x0 + tileSize)
@@ -301,55 +401,74 @@ object HonorAiEnhancementEngine {
                 val tileOut = runSpatialModel(session, tileInput, tw, th)
 
                 val srTw = tw * 2
-                val srTh = th * 2
                 val srOverlap = overlap * 2
                 val planeSize = srTw * srTh
 
                 for (ty in 0 until srTh) {
                     val wy = featherWeight(ty, srTh, y0 > 0, y1 < h, srOverlap)
-                    val dstRow = (y0 * 2 + ty) * outW
+                    val dstRow = ty * outW
                     val srcRow = ty * srTw
                     for (tx in 0 until srTw) {
                         val wx = featherWeight(tx, srTw, x0 > 0, x1 < w, srOverlap)
                         val weight = wx * wy
-                        val pIdx = dstRow + (x0 * 2 + tx)
+                        val sIdx = dstRow + (x0 * 2 + tx)
                         val tIdx = srcRow + tx
 
-                        val r = tileOut[tIdx]
-                        val g = tileOut[planeSize + tIdx]
-                        val b = tileOut[planeSize * 2 + tIdx]
-
-                        if (portraitProtected) {
-                            // Keep subtle luminance transition on human subjects
-                            accR[pIdx] += r * weight
-                            accG[pIdx] += g * weight
-                            accB[pIdx] += b * weight
-                        } else {
-                            accR[pIdx] += r * weight
-                            accG[pIdx] += g * weight
-                            accB[pIdx] += b * weight
-                        }
-                        accW[pIdx] += weight
+                        stripR[sIdx] += tileOut[tIdx] * weight
+                        stripG[sIdx] += tileOut[planeSize + tIdx] * weight
+                        stripB[sIdx] += tileOut[planeSize * 2 + tIdx] * weight
+                        stripW[sIdx] += weight
                     }
                 }
                 if (x1 >= w) break
                 x0 += step
             }
+
+            val doneRows = if (y1 >= h) srTh else srStep
+            for (ty in 0 until doneRows) {
+                val outY = y0 * 2 + ty
+                val stripRow = ty * outW
+                for (x in 0 until outW) {
+                    val sIdx = stripRow + x
+                    val invW = if (stripW[sIdx] > 1e-6f) 1f / stripW[sIdx] else 1f
+                    val r = (stripR[sIdx] * invW * 255f + 0.5f).toInt().coerceIn(0, 255)
+                    val g = (stripG[sIdx] * invW * 255f + 0.5f).toInt().coerceIn(0, 255)
+                    val b = (stripB[sIdx] * invW * 255f + 0.5f).toInt().coerceIn(0, 255)
+                    rowOut[x] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+                }
+                outBitmap.setPixels(rowOut, 0, outW, 0, outY, outW, 1)
+            }
+
             if (y1 >= h) break
+            val carryRows = srTh - srStep
+            if (carryRows > 0) {
+                val srcStart = srStep * outW
+                val copyCount = carryRows * outW
+                System.arraycopy(stripR, srcStart, stripR, 0, copyCount)
+                System.arraycopy(stripG, srcStart, stripG, 0, copyCount)
+                System.arraycopy(stripB, srcStart, stripB, 0, copyCount)
+                System.arraycopy(stripW, srcStart, stripW, 0, copyCount)
+                stripR.fill(0f, copyCount, stripCapacity)
+                stripG.fill(0f, copyCount, stripCapacity)
+                stripB.fill(0f, copyCount, stripCapacity)
+                stripW.fill(0f, copyCount, stripCapacity)
+            } else {
+                stripR.fill(0f)
+                stripG.fill(0f)
+                stripB.fill(0f)
+                stripW.fill(0f)
+            }
             y0 += step
         }
 
-        val outPixels = IntArray(outW * outH)
-        for (i in outPixels.indices) {
-            val invW = if (accW[i] > 1e-6f) 1f / accW[i] else 1f
-            val r = (accR[i] * invW * 255f + 0.5f).toInt().coerceIn(0, 255)
-            val g = (accG[i] * invW * 255f + 0.5f).toInt().coerceIn(0, 255)
-            val b = (accB[i] * invW * 255f + 0.5f).toInt().coerceIn(0, 255)
-            outPixels[i] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
-        }
-        return Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888).apply {
-            setPixels(outPixels, 0, outW, 0, 0, outW, outH)
-        }
+        return outBitmap
+    }
+
+    private fun packedLuma(px: Int): Float {
+        val r = ((px ushr 16) and 0xFF)
+        val g = ((px ushr 8) and 0xFF)
+        val b = (px and 0xFF)
+        return (77 * r + 150 * g + 29 * b) * (1f / (256f * 255f))
     }
 
     private fun runSpatialModel(
@@ -380,8 +499,8 @@ object HonorAiEnhancementEngine {
     ): Bitmap {
         val w = src.width
         val h = src.height
-        val pixels = IntArray(w * h)
-        src.getPixels(pixels, 0, w, 0, 0, w, h)
+        val row = IntArray(w)
+        val outBitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
 
         val hasMask = subjectMask != null && subjectMask.hasSubject
         val maskW = subjectMask?.width ?: 0
@@ -389,11 +508,10 @@ object HonorAiEnhancementEngine {
         val maskArr = subjectMask?.weights
 
         for (y in 0 until h) {
-            val rowOff = y * w
+            src.getPixels(row, 0, w, 0, y, w, 1)
             val my = if (hasMask) ((y * maskH) / h).coerceIn(0, maskH - 1) else 0
             for (x in 0 until w) {
-                val idx = rowOff + x
-                val px = pixels[idx]
+                val px = row[x]
                 val r = ((px ushr 16) and 0xFF) / 255f
                 val g = ((px ushr 8) and 0xFF) / 255f
                 val b = (px and 0xFF) / 255f
@@ -416,13 +534,12 @@ object HonorAiEnhancementEngine {
                 val outR = (toned[0] * 255f + 0.5f).toInt().coerceIn(0, 255)
                 val outG = (toned[1] * 255f + 0.5f).toInt().coerceIn(0, 255)
                 val outB = (toned[2] * 255f + 0.5f).toInt().coerceIn(0, 255)
-                pixels[idx] = (0xFF shl 24) or (outR shl 16) or (outG shl 8) or outB
+                row[x] = (0xFF shl 24) or (outR shl 16) or (outG shl 8) or outB
             }
+            outBitmap.setPixels(row, 0, w, 0, y, w, 1)
         }
 
-        return Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).apply {
-            setPixels(pixels, 0, w, 0, 0, w, h)
-        }
+        return outBitmap
     }
 
     internal fun decodeSceneIspPrediction(
@@ -479,31 +596,31 @@ object HonorAiEnhancementEngine {
         val luma = (0.299f * r + 0.587f * g + 0.114f * b).coerceIn(0f, 1f)
         val skinWeight = max(subjectWeight * 0.85f, computeSkinLikelihood(r, g, b))
 
-        // 1. Adaptive shadow lift & highlight roll-off (smooth filmic HDR compression)
-        val shadowGain = if (luma < 0.45f) {
-            val weight = (1f - luma / 0.45f).pow(1.45f)
+        // 1. Adaptive shadow lift & bright airy highlight roll-off (preserves clean daylight luminance)
+        val shadowGain = if (luma < 0.44f) {
+            val weight = (1f - luma / 0.44f).pow(1.45f)
             val liftAmp = when (isp.scene) {
                 HonorAiScene.NIGHT -> 0.22f + isp.shadowLift * 0.18f
                 HonorAiScene.PORTRAIT -> 0.12f + isp.shadowLift * 0.14f
-                else -> 0.10f + isp.shadowLift * 0.14f
+                else -> 0.08f + isp.shadowLift * 0.11f
             }
             1f + weight * liftAmp * (1f - 0.20f * skinWeight)
         } else {
             1f
         }
 
-        val highlightCompress = if (luma > 0.68f) {
-            val t = ((luma - 0.68f) / 0.32f).coerceIn(0f, 1f)
-            val recoverAmp = 0.06f + isp.highlightRecover * 0.12f
+        val highlightCompress = if (luma > 0.78f) {
+            val t = ((luma - 0.78f) / 0.22f).coerceIn(0f, 1f)
+            val recoverAmp = 0.035f + isp.highlightRecover * 0.065f
             1f - t * t * recoverAmp
         } else {
             1f
         }
 
         val hdrLuma = (luma * shadowGain * highlightCompress).coerceIn(0f, 1f)
-        // Damp S-curve in deep shadows (<0.30) so lifted dark detail is never pushed back down
-        val shadowProtect = ((hdrLuma - 0.05f) / 0.25f).coerceIn(0f, 1f)
-        val contrastStrength = (0.04f + isp.contrastBoost * 0.12f) *
+        // Protect dark foliage/shadows (<0.38) so lifted dark detail is never pushed back down
+        val shadowProtect = ((hdrLuma - 0.08f) / 0.30f).coerceIn(0f, 1f)
+        val contrastStrength = (0.03f + isp.contrastBoost * 0.08f) *
             shadowProtect *
             (if (portraitProtected) (1f - 0.5f * skinWeight) else 1f)
         val targetLuma = (hdrLuma + contrastStrength * (hdrLuma - 0.5f) * (1f - abs(2f * hdrLuma - 1f)))
@@ -519,11 +636,11 @@ object HonorAiEnhancementEngine {
         val minC = min(nr, min(ng, nb))
         val chroma = maxC - minC
         val sceneVib = when (isp.scene) {
-            HonorAiScene.LANDSCAPE -> 0.18f + isp.vibrance * 0.16f
-            HonorAiScene.MACRO_FOOD -> 0.16f + isp.vibrance * 0.14f
+            HonorAiScene.LANDSCAPE -> 0.11f + isp.vibrance * 0.12f
+            HonorAiScene.MACRO_FOOD -> 0.13f + isp.vibrance * 0.12f
             HonorAiScene.DOCUMENT -> 0.02f
-            HonorAiScene.PORTRAIT -> 0.08f + isp.vibrance * 0.08f
-            HonorAiScene.NIGHT -> 0.10f + isp.vibrance * 0.10f
+            HonorAiScene.PORTRAIT -> 0.07f + isp.vibrance * 0.07f
+            HonorAiScene.NIGHT -> 0.09f + isp.vibrance * 0.09f
         }
         val effectiveVib = sceneVib * (1f - chroma).coerceIn(0.15f, 1f) * (1f - 0.78f * skinWeight)
         if (effectiveVib > 0.001f) {

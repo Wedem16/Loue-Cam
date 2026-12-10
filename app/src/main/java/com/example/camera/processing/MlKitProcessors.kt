@@ -28,10 +28,12 @@ object MlKitProcessors {
     )
 
     suspend fun extractSubjectMask(src: Bitmap): SubjectMask? = withContext(Dispatchers.Default) {
-        val options = SelfieSegmenterOptions.Builder()
-            .setDetectorMode(SelfieSegmenterOptions.SINGLE_IMAGE_MODE)
-            .build()
-        val segmenter = Segmentation.getClient(options)
+        val segmenter = runCatching {
+            val options = SelfieSegmenterOptions.Builder()
+                .setDetectorMode(SelfieSegmenterOptions.SINGLE_IMAGE_MODE)
+                .build()
+            Segmentation.getClient(options)
+        }.getOrNull() ?: return@withContext null
         val mask: SegmentationMask? = try {
             val inputImage = InputImage.fromBitmap(src, 0)
             suspendCancellableCoroutine { cont ->
@@ -43,7 +45,7 @@ object MlKitProcessors {
                         if (cont.isActive) cont.resume(null)
                     }
             }
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
             null
         } finally {
             runCatching { segmenter.close() }

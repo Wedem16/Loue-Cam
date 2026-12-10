@@ -70,7 +70,7 @@ data class NightSkyDenoiseResult(
 object NightSkyDenoiseEngine {
 
     private const val DETAIL_MODEL_ASSET = "models/honor_detail_restore_net.onnx"
-    private const val MAX_WORKING_EDGE_PX = 2400
+    private const val MAX_WORKING_EDGE_PX = 3072
 
     private val sessionMutex = Mutex()
     private val env: OrtEnvironment by lazy { OrtEnvironment.getEnvironment() }
@@ -177,7 +177,7 @@ object NightSkyDenoiseEngine {
             val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             BitmapFactory.decodeByteArray(frameBytesList.first(), 0, frameBytesList.first().size, boundsOpts)
             val maxDim = maxOf(boundsOpts.outWidth, boundsOpts.outHeight)
-            val maxEdgeLimit = safeMaxEdgePx(defaultMax = 1800, lowHeapMax = 1440)
+            val maxEdgeLimit = safeMaxEdgePx(defaultMax = 2560, lowHeapMax = 1600)
             var sampleSize = 1
             while (maxDim / sampleSize > maxEdgeLimit) {
                 sampleSize *= 2
@@ -260,7 +260,7 @@ object NightSkyDenoiseEngine {
                 )
             }
 
-            val maxWorking = safeMaxEdgePx(defaultMax = MAX_WORKING_EDGE_PX, lowHeapMax = 1600)
+            val maxWorking = safeMaxEdgePx(defaultMax = MAX_WORKING_EDGE_PX, lowHeapMax = 1920)
             val workingInput = constrainMaxEdge(sourceBitmap, maxWorking)
             val w = workingInput.width
             val h = workingInput.height
@@ -386,14 +386,16 @@ object NightSkyDenoiseEngine {
     ): IntArray? {
         val session = nnSession ?: return null
         return runCatching {
-            val accR = FloatArray(w * h)
-            val accG = FloatArray(w * h)
-            val accB = FloatArray(w * h)
-            val accW = FloatArray(w * h)
-
             val tileSize = 256
             val overlap = 12
             val step = tileSize - overlap * 2
+
+            val stripCapacity = w * tileSize
+            val stripR = FloatArray(stripCapacity)
+            val stripG = FloatArray(stripCapacity)
+            val stripB = FloatArray(stripCapacity)
+            val stripW = FloatArray(stripCapacity)
+            val outPixels = IntArray(w * h)
 
             var y0 = 0
             while (y0 < h) {
@@ -432,33 +434,60 @@ object NightSkyDenoiseEngine {
 
                     for (ty in 0 until th) {
                         val wy = featherWeight(ty, th, y0 > 0, y1 < h, overlap)
-                        val dstRow = (y0 + ty) * w
+                        val stripRow = ty * w
                         val srcRow = ty * tw
                         for (tx in 0 until tw) {
                             val wx = featherWeight(tx, tw, x0 > 0, x1 < w, overlap)
                             val wt = wx * wy
-                            val pIdx = dstRow + x0 + tx
+                            val sIdx = stripRow + x0 + tx
                             val tIdx = srcRow + tx
-                            accR[pIdx] += tileOut[tIdx] * wt
-                            accG[pIdx] += tileOut[plane + tIdx] * wt
-                            accB[pIdx] += tileOut[plane * 2 + tIdx] * wt
-                            accW[pIdx] += wt
+                            stripR[sIdx] += tileOut[tIdx] * wt
+                            stripG[sIdx] += tileOut[plane + tIdx] * wt
+                            stripB[sIdx] += tileOut[plane * 2 + tIdx] * wt
+                            stripW[sIdx] += wt
                         }
                     }
                     if (x1 >= w) break
                     x0 += step
                 }
+
+                val doneRows = if (y1 >= h) th else step
+                for (ty in 0 until doneRows) {
+                    val dstRow = (y0 + ty) * w
+                    val stripRow = ty * w
+                    for (x in 0 until w) {
+                        val sIdx = stripRow + x
+                        val invW = if (stripW[sIdx] > 1e-6f) 1f / stripW[sIdx] else 1f
+                        val r = (stripR[sIdx] * invW * 255f + 0.5f).toInt().coerceIn(0, 255)
+                        val g = (stripG[sIdx] * invW * 255f + 0.5f).toInt().coerceIn(0, 255)
+                        val b = (stripB[sIdx] * invW * 255f + 0.5f).toInt().coerceIn(0, 255)
+                        outPixels[dstRow + x] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+                    }
+                }
+
                 if (y1 >= h) break
+                val carryRows = th - step
+                if (carryRows > 0) {
+                    val srcStart = step * w
+                    val copyCount = carryRows * w
+                    System.arraycopy(stripR, srcStart, stripR, 0, copyCount)
+                    System.arraycopy(stripG, srcStart, stripG, 0, copyCount)
+                    System.arraycopy(stripB, srcStart, stripB, 0, copyCount)
+                    System.arraycopy(stripW, srcStart, stripW, 0, copyCount)
+                    stripR.fill(0f, copyCount, stripCapacity)
+                    stripG.fill(0f, copyCount, stripCapacity)
+                    stripB.fill(0f, copyCount, stripCapacity)
+                    stripW.fill(0f, copyCount, stripCapacity)
+                } else {
+                    stripR.fill(0f)
+                    stripG.fill(0f)
+                    stripB.fill(0f)
+                    stripW.fill(0f)
+                }
                 y0 += step
             }
 
-            IntArray(w * h) { i ->
-                val invW = if (accW[i] > 1e-6f) 1f / accW[i] else 1f
-                val r = (accR[i] * invW * 255f + 0.5f).toInt().coerceIn(0, 255)
-                val g = (accG[i] * invW * 255f + 0.5f).toInt().coerceIn(0, 255)
-                val b = (accB[i] * invW * 255f + 0.5f).toInt().coerceIn(0, 255)
-                (0xFF shl 24) or (r shl 16) or (g shl 8) or b
-            }
+            outPixels
         }.getOrNull()
     }
 

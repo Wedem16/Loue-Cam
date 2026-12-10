@@ -29,6 +29,10 @@ import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.ImageProxy
 import androidx.camera.core.Preview
 import androidx.camera.core.SurfaceOrientedMeteringPointFactory
+import androidx.camera.core.resolutionselector.AspectRatioStrategy
+import androidx.camera.core.resolutionselector.ResolutionFilter
+import androidx.camera.core.resolutionselector.ResolutionSelector
+import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.LifecycleOwner
@@ -185,8 +189,51 @@ class CameraXCaptureEngine(
                 AspectRatioOption.RATIO_1_1 -> AspectRatio.RATIO_4_3
             }
 
+            val wantRatio = if (targetAspect == AspectRatio.RATIO_16_9) 16f / 9f else 4f / 3f
+            val aspectStrategy = if (targetAspect == AspectRatio.RATIO_16_9) {
+                AspectRatioStrategy.RATIO_16_9_FALLBACK_AUTO_STRATEGY
+            } else {
+                AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY
+            }
+
+            val previewSelector = ResolutionSelector.Builder()
+                .setAspectRatioStrategy(aspectStrategy)
+                .setResolutionStrategy(
+                    ResolutionStrategy(
+                        if (targetAspect == AspectRatio.RATIO_16_9) Size(1920, 1080) else Size(1440, 1080),
+                        ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER
+                    )
+                )
+                .build()
+
+            val captureResolutionSelector = ResolutionSelector.Builder()
+                .setAspectRatioStrategy(aspectStrategy)
+                .setResolutionStrategy(ResolutionStrategy.HIGHEST_AVAILABLE_STRATEGY)
+                .setResolutionFilter(
+                    ResolutionFilter { supportedSizes, _ ->
+                        val matching = supportedSizes.filter { sz ->
+                            val longEdge = maxOf(sz.width, sz.height).toFloat()
+                            val shortEdge = minOf(sz.width, sz.height).coerceAtLeast(1).toFloat()
+                            kotlin.math.abs((longEdge / shortEdge) - wantRatio) <= 0.08f
+                        }
+                        val pool = matching.ifEmpty { supportedSizes }
+                        pool.sortedByDescending { it.width.toLong() * it.height.toLong() }
+                    }
+                )
+                .build()
+
+            val analysisSelector = ResolutionSelector.Builder()
+                .setAspectRatioStrategy(aspectStrategy)
+                .setResolutionStrategy(
+                    ResolutionStrategy(
+                        Size(640, 480),
+                        ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER
+                    )
+                )
+                .build()
+
             val previewBuilder = Preview.Builder()
-                .setTargetAspectRatio(targetAspect)
+                .setResolutionSelector(previewSelector)
                 .setTargetRotation(displayRotation)
 
             Camera2Interop.Extender(previewBuilder).apply {
@@ -234,18 +281,18 @@ class CameraXCaptureEngine(
 
             val captureBuilder = ImageCapture.Builder()
                 .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
-                .setTargetAspectRatio(targetAspect)
+                .setResolutionSelector(captureResolutionSelector)
                 .setTargetRotation(displayRotation)
                 .setFlashMode(mapFlashMode(flashMode))
                 .setJpegQuality(
-                    if (settingsState.photoFormat == PhotoFormatOption.JPEG_MAX) 100 else 95
+                    if (settingsState.photoFormat == PhotoFormatOption.JPEG_MAX) 100 else 98
                 )
 
             val imageCapture = captureBuilder.build()
 
             val imageAnalysis = ImageAnalysis.Builder()
                 .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
-                .setTargetAspectRatio(targetAspect)
+                .setResolutionSelector(analysisSelector)
                 .build().also { analysis ->
                     analysis.setAnalyzer(analysisExecutor) { proxy ->
                         processHistogramFrame(proxy)
@@ -362,18 +409,16 @@ class CameraXCaptureEngine(
                 override fun onCaptureSuccess(image: ImageProxy) {
                     scope.launch {
                         try {
-                            val jpegBytes = extractOrientedJpegBytes(
-                                image = image,
-                                mirrorFront = isFront && snapshotSettings.mirrorFrontCamera
-                            )
+                            val rawCapture = extractRawJpegAndRotation(image)
                             image.close()
 
-                            if (jpegBytes == null || jpegBytes.isEmpty()) {
+                            if (rawCapture == null || rawCapture.first.isEmpty()) {
                                 withContext(Dispatchers.Main) {
                                     callbacks.onError("Failed to read CameraX captured photo buffer")
                                 }
                                 return@launch
                             }
+                            val (jpegBytes, rotationDeg) = rawCapture
 
                             val digitalZoomCrop = computeDigitalZoomCropFactor(
                                 camInfo = camInfo,
@@ -390,7 +435,7 @@ class CameraXCaptureEngine(
                                 rawBytes = jpegBytes,
                                 filter = snapshotFilter,
                                 aspectRatio = snapshotSettings.photoAspectRatio,
-                                mirrorHorizontal = false,
+                                mirrorHorizontal = isFront && snapshotSettings.mirrorFrontCamera,
                                 watermarkText = if (snapshotSettings.watermarkEnabled) {
                                     buildWatermarkLabel(camInfo, snapshotMode)
                                 } else {
@@ -402,7 +447,8 @@ class CameraXCaptureEngine(
                                 context = context,
                                 portraitBokeh = snapshotMode == CameraMode.PORTRAIT,
                                 useGpuAcceleration = snapshotSettings.gpuAccelerationEnabled,
-                                applyRealisticHdrRollOff = snapshotHdr && snapshotSettings.realisticHdrFusion
+                                applyRealisticHdrRollOff = snapshotHdr && snapshotSettings.realisticHdrFusion,
+                                rotationDegrees = rotationDeg
                             )
 
                             val resolvedFmt = if (effectiveFmt == PhotoFormatOption.HEIC_HIGH_EFFICIENCY) {
@@ -551,45 +597,12 @@ class CameraXCaptureEngine(
         }
     }
 
-    private fun extractOrientedJpegBytes(image: ImageProxy, mirrorFront: Boolean): ByteArray? {
+    private fun extractRawJpegAndRotation(image: ImageProxy): Pair<ByteArray, Int>? {
         val plane = image.planes.firstOrNull() ?: return null
         val buffer = plane.buffer
         val raw = ByteArray(buffer.remaining())
         buffer.get(raw)
-
-        val rotationDeg = image.imageInfo.rotationDegrees
-        if (rotationDeg == 0 && !mirrorFront) {
-            return raw
-        }
-        val decoded = BitmapFactory.decodeByteArray(raw, 0, raw.size) ?: return raw
-        return try {
-            val matrix = Matrix()
-            if (rotationDeg != 0) {
-                matrix.postRotate(rotationDeg.toFloat())
-            }
-            if (mirrorFront) {
-                matrix.postScale(-1f, 1f)
-            }
-            val transformed = Bitmap.createBitmap(
-                decoded,
-                0,
-                0,
-                decoded.width,
-                decoded.height,
-                matrix,
-                true
-            )
-            if (transformed !== decoded) {
-                decoded.recycle()
-            }
-            val out = ByteArrayOutputStream()
-            transformed.compress(Bitmap.CompressFormat.JPEG, 98, out)
-            transformed.recycle()
-            out.toByteArray()
-        } catch (_: Exception) {
-            if (!decoded.isRecycled) decoded.recycle()
-            raw
-        }
+        return raw to image.imageInfo.rotationDegrees
     }
 
     private fun computeDigitalZoomCropFactor(camInfo: CameraDeviceInfo?, requestedZoom: Float): Float {

@@ -18,7 +18,7 @@ on:
           - both
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build-apk:
@@ -152,6 +152,7 @@ jobs:
           "$BT_DIR/aapt2" dump badging "$APK" | head -n 20
 
       - name: Upload Debug APK
+        id: upload_debug
         if: ${{ github.event_name != 'workflow_dispatch' || inputs.build_type == 'debug' || inputs.build_type == 'both' }}
         uses: actions/upload-artifact@v4
         with:
@@ -236,6 +237,7 @@ jobs:
           "$BT_DIR/aapt2" dump badging "$APK" | head -n 20
 
       - name: Upload Release APK
+        id: upload_release
         if: ${{ steps.release_signing.outputs.ready == 'true' && ((github.event_name == 'workflow_dispatch' && (inputs.build_type == 'release' || inputs.build_type == 'both')) || github.event_name == 'push') }}
         uses: actions/upload-artifact@v4
         with:
@@ -243,3 +245,65 @@ jobs:
           path: app/build/outputs/apk/release/*.apk
           if-no-files-found: error
           retention-days: 30
+
+      - name: Publish APK Download Links
+        if: ${{ always() && (steps.upload_debug.outcome == 'success' || steps.upload_release.outcome == 'success') }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEBUG_ARTIFACT_URL: ${{ steps.upload_debug.outputs.artifact-url }}
+          RELEASE_ARTIFACT_URL: ${{ steps.upload_release.outputs.artifact-url }}
+        run: |
+          TAG="build-${GITHUB_RUN_NUMBER}"
+          FILES=()
+          HAS_DEBUG=false
+          HAS_RELEASE=false
+
+          DEBUG_APK=$(find app/build/outputs/apk/debug -name "*.apk" 2>/dev/null | head -n 1 || true)
+          if [ -n "$DEBUG_APK" ] && [ -f "$DEBUG_APK" ]; then
+            cp "$DEBUG_APK" /tmp/Optic600-debug.apk
+            FILES+=("/tmp/Optic600-debug.apk")
+            HAS_DEBUG=true
+          fi
+
+          RELEASE_APK=$(find app/build/outputs/apk/release -name "*.apk" 2>/dev/null | head -n 1 || true)
+          if [ -n "$RELEASE_APK" ] && [ -f "$RELEASE_APK" ]; then
+            cp "$RELEASE_APK" /tmp/Optic600-release.apk
+            FILES+=("/tmp/Optic600-release.apk")
+            HAS_RELEASE=true
+          fi
+
+          RELEASE_PUBLISHED=false
+          if [ "${#FILES[@]}" -gt 0 ] && { [ "$GITHUB_EVENT_NAME" = "push" ] || [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; }; then
+            if gh release view "$TAG" >/dev/null 2>&1; then
+              if gh release upload "$TAG" "${FILES[@]}" --clobber; then
+                RELEASE_PUBLISHED=true
+              fi
+            else
+              if gh release create "$TAG" "${FILES[@]}" \
+                --title "Optic 600 APK (Build #${GITHUB_RUN_NUMBER})" \
+                --notes "Automated Optic 600 APK build from commit ${GITHUB_SHA}." \
+                --latest; then
+                RELEASE_PUBLISHED=true
+              fi
+            fi
+          fi
+
+          {
+            echo "## Optic 600 APK Downloads"
+            echo ""
+            if [ "$RELEASE_PUBLISHED" = "true" ]; then
+              echo "- **GitHub Release Page:** https://github.com/${GITHUB_REPOSITORY}/releases/tag/${TAG}"
+              if [ "$HAS_DEBUG" = "true" ]; then
+                echo "- **Direct Debug APK Download:** https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/Optic600-debug.apk"
+              fi
+              if [ "$HAS_RELEASE" = "true" ]; then
+                echo "- **Direct Release APK Download:** https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/Optic600-release.apk"
+              fi
+            fi
+            if [ -n "$DEBUG_ARTIFACT_URL" ]; then
+              echo "- **Workflow Debug Artifact (ZIP):** ${DEBUG_ARTIFACT_URL}"
+            fi
+            if [ -n "$RELEASE_ARTIFACT_URL" ]; then
+              echo "- **Workflow Release Artifact (ZIP):** ${RELEASE_ARTIFACT_URL}"
+            fi
+          } | tee -a "$GITHUB_STEP_SUMMARY"

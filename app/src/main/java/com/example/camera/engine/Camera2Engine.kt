@@ -1407,7 +1407,7 @@ class Camera2Engine(
                     if (effectiveFmt == PhotoFormatOption.JPEG_MAX ||
                         effectiveFmt == PhotoFormatOption.PNG_LOSSLESS ||
                         effectiveFmt == PhotoFormatOption.WEBP_LOSSLESS
-                    ) 100.toByte() else 96.toByte()
+                    ) 100.toByte() else 98.toByte()
                 )
                 if (info.hasFlash && flashMode == FlashMode.ON) {
                     set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_SINGLE)
@@ -1527,7 +1527,7 @@ class Camera2Engine(
                     set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
                     set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, ev)
                     set(CaptureRequest.JPEG_ORIENTATION, computeJpegOrientation(info))
-                    set(CaptureRequest.JPEG_QUALITY, 94.toByte())
+                    set(CaptureRequest.JPEG_QUALITY, 97.toByte())
                 }.build()
             }
             session.captureBurst(requests, null, handler)

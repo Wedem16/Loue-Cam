@@ -260,10 +260,13 @@ object ImageProcessingPipeline {
         logProfile: CameraLogProfile = CameraLogProfile.NONE,
         useGpuAcceleration: Boolean = true,
         applyRealisticHdrRollOff: Boolean = false,
-        fullViewportRatio: Float = AspectRatioOption.RATIO_FULL.ratio
+        fullViewportRatio: Float = AspectRatioOption.RATIO_FULL.ratio,
+        rotationDegrees: Int = 0
     ): ByteArray = withContext(Dispatchers.Default) {
         val safeDigitalZoom = digitalZoomScale.coerceIn(1.0f, 30.0f)
-        val needsEdit = filter != CameraFilter.ORIGINAL ||
+        val normRotation = ((rotationDegrees % 360) + 360) % 360
+        val needsEdit = normRotation != 0 ||
+            filter != CameraFilter.ORIGINAL ||
             logProfile != CameraLogProfile.NONE ||
             applyRealisticHdrRollOff ||
             aspectRatio != AspectRatioOption.RATIO_4_3 ||
@@ -281,8 +284,10 @@ object ImageProcessingPipeline {
 
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, bounds)
+        val maxMem = Runtime.getRuntime().maxMemory()
+        val maxDecodeEdge = if (maxMem in 1L..268_435_456L) 3200 else 6144
         var sample = 1
-        while (maxOf(bounds.outWidth, bounds.outHeight) / sample > 4096) {
+        while (maxOf(bounds.outWidth, bounds.outHeight) / sample > maxDecodeEdge) {
             sample *= 2
         }
         val decoded = BitmapFactory.decodeByteArray(
@@ -295,9 +300,15 @@ object ImageProcessingPipeline {
             }
         ) ?: return@withContext rawBytes
 
-        // Apply mirror if front camera mirror enabled
-        val oriented = if (mirrorHorizontal) {
-            val matrix = Matrix().apply { preScale(-1f, 1f) }
+        // Apply rotation + mirror in one transform when needed (avoids intermediate JPEG re-encoding)
+        val oriented = if (normRotation != 0 || mirrorHorizontal) {
+            val matrix = Matrix()
+            if (normRotation != 0) {
+                matrix.postRotate(normRotation.toFloat())
+            }
+            if (mirrorHorizontal) {
+                matrix.postScale(-1f, 1f)
+            }
             Bitmap.createBitmap(decoded, 0, 0, decoded.width, decoded.height, matrix, true).also {
                 if (it != decoded) decoded.recycle()
             }
@@ -462,7 +473,7 @@ object ImageProcessingPipeline {
             PhotoFormatOption.JPEG_STANDARD,
             PhotoFormatOption.RAW_DNG,
             PhotoFormatOption.RAW_PLUS_JPEG -> {
-                outBitmap.compress(Bitmap.CompressFormat.JPEG, 94, output)
+                outBitmap.compress(Bitmap.CompressFormat.JPEG, 98, output)
             }
         }
         outBitmap.recycle()
@@ -731,7 +742,11 @@ object ImageProcessingPipeline {
                 BitmapFactory.decodeByteArray(frameBytesList.first(), 0, frameBytesList.first().size, boundsOpts)
                 val maxDim = maxOf(boundsOpts.outWidth, boundsOpts.outHeight)
                 val maxMem = Runtime.getRuntime().maxMemory()
-                val maxEdgeLimit = if (maxMem in 1L..268_435_456L) 1440 else 1920
+                val maxEdgeLimit = when {
+                    maxMem in 1L..268_435_456L -> 1600
+                    maxMem <= 402_653_184L -> 2048
+                    else -> 2880
+                }
                 var sampleSize = 1
                 while (maxDim / sampleSize > maxEdgeLimit) {
                     sampleSize *= 2
@@ -780,7 +795,7 @@ object ImageProcessingPipeline {
                 try {
                     mergedBitmap.setPixels(mergedPixels, 0, width, 0, 0, width, height)
                     val output = ByteArrayOutputStream()
-                    mergedBitmap.compress(Bitmap.CompressFormat.JPEG, 95, output)
+                    mergedBitmap.compress(Bitmap.CompressFormat.JPEG, 97, output)
                     output.toByteArray()
                 } finally {
                     if (!mergedBitmap.isRecycled) mergedBitmap.recycle()
