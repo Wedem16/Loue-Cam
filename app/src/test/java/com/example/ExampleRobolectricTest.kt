@@ -149,4 +149,161 @@ class ExampleRobolectricTest {
     assertEquals(3072, outBounds.outWidth)
     assertEquals(4096, outBounds.outHeight)
   }
+
+  private fun sampleCameraDeviceInfo(
+    supportedVideoFpsBySize: Map<String, List<Int>>,
+    supportedAeFpsRanges: List<android.util.Range<Int>>,
+    supportsRawDng: Boolean = true,
+    rawVideoSize: android.util.Size? = android.util.Size(4000, 3000)
+  ): com.example.camera.model.CameraDeviceInfo {
+    return com.example.camera.model.CameraDeviceInfo(
+      cameraId = "0",
+      facing = com.example.camera.model.LensFacing.REAR,
+      hardwareLevel = com.example.camera.model.HardwareLevel.LEVEL_3,
+      isLevel3Supported = true,
+      lensTitle = "Main 23mm",
+      zoomBadge = "1x",
+      sensorOrientationDeg = 90,
+      physicalCameraIds = emptyList(),
+      sensorPixelArray = android.util.Size(4000, 3000),
+      reportedMegapixels = 12.0,
+      aperture = 1.9f,
+      focalLengthMm = 5.4f,
+      hasFlash = true,
+      hasOisHardwareReported = true,
+      supportsManualSensor = true,
+      supportsManualPostProcessing = true,
+      supportsRawDng = supportsRawDng,
+      supportsConstrainedHighSpeed = false,
+      supportsTenBitHdrVideo = true,
+      supportedDynamicRangeProfiles = emptyList(),
+      binnedPhotoSize = android.util.Size(4000, 3000),
+      fullResPhotoSize = null,
+      supportedJpegSizes = listOf(android.util.Size(4000, 3000)),
+      supportedRawSizes = if (supportsRawDng && rawVideoSize != null) listOf(rawVideoSize) else emptyList(),
+      supportedPreviewSizes = listOf(android.util.Size(1920, 1080), android.util.Size(1280, 720)),
+      supportedVideoSizes = listOf(android.util.Size(3840, 2160), android.util.Size(1920, 1080), android.util.Size(1280, 720)),
+      supportedAeFpsRanges = supportedAeFpsRanges,
+      supportedVideoProfiles = emptyList(),
+      supportedHighSpeedProfiles = emptyList(),
+      supportedVideoFpsBySize = supportedVideoFpsBySize,
+      supportedPreviewMaxFpsBySize = mapOf("1920x1080" to 60, "1280x720" to 60),
+      rawVideoSize = rawVideoSize,
+      maxRawVideoFps = if (supportsRawDng && rawVideoSize != null) 24 else 0,
+      availableVideoStabilizationModes = listOf(0, 1),
+      isoRange = android.util.Range(50, 3200),
+      exposureTimeRangeNs = android.util.Range(100_000L, 1_000_000_000L),
+      minFocusDistance = 10f,
+      maxDigitalZoom = 10f,
+      zoomRatioRange = 1f..10f,
+      exposureCompRange = android.util.Range(-12, 12),
+      exposureCompStep = 0.25f,
+      referenceSpec = com.example.camera.model.Honor600ReferenceSpecs.REAR_SPEC
+    )
+  }
+
+  @Test
+  fun `camera device gates 60fps strictly per resolution and detects raw video capability`() {
+    val camWithFhd60Only = sampleCameraDeviceInfo(
+      supportedVideoFpsBySize = mapOf(
+        "3840x2160" to listOf(24, 30),
+        "1920x1080" to listOf(24, 30, 60)
+      ),
+      supportedAeFpsRanges = listOf(android.util.Range(15, 30), android.util.Range(30, 30), android.util.Range(60, 60)),
+      supportsRawDng = true,
+      rawVideoSize = android.util.Size(4000, 3000)
+    )
+    assertTrue(camWithFhd60Only.supportsVideoSpec(1920, 1080, 60))
+    assertFalse(camWithFhd60Only.supportsVideoSpec(3840, 2160, 60))
+    assertTrue(camWithFhd60Only.supportsVideoSpec(3840, 2160, 30))
+    assertTrue(camWithFhd60Only.supportsRawVideo)
+
+    val camNoRaw = sampleCameraDeviceInfo(
+      supportedVideoFpsBySize = mapOf("1920x1080" to listOf(24, 30)),
+      supportedAeFpsRanges = listOf(android.util.Range(15, 30), android.util.Range(30, 30)),
+      supportsRawDng = false,
+      rawVideoSize = null
+    )
+    assertFalse(camNoRaw.supportsVideoSpec(1920, 1080, 60))
+    assertFalse(camNoRaw.supportsRawVideo)
+  }
+
+  @Test
+  fun `videoEncoderAdvisor enforces hardware AE fps caps and configures All-I RAW fallback`() {
+    // 1) Camera supports 4K@30 and 1080p@60 -> requesting 4K@60 cleanly switches to 1080p@60 with downgradeNote
+    val camFhd60 = sampleCameraDeviceInfo(
+      supportedVideoFpsBySize = mapOf(
+        "3840x2160" to listOf(24, 30),
+        "1920x1080" to listOf(24, 30, 60)
+      ),
+      supportedAeFpsRanges = listOf(android.util.Range(30, 30), android.util.Range(60, 60))
+    )
+    val resolvedFhd60 = VideoEncoderAdvisor.resolveVideoConfig(
+      info = camFhd60,
+      desiredWidth = 3840,
+      desiredHeight = 2160,
+      desiredFps = 60,
+      desiredFormat = com.example.camera.model.VideoFormatOption.H264_AVC,
+      desiredBitrate = com.example.camera.model.VideoBitrateOption.MBPS_60,
+      autoFps = false,
+      hasActiveTenBitDynamicProfile = false,
+      isEfficientHevcToggle = false
+    )
+    assertEquals(1920, resolvedFhd60.size.width)
+    assertEquals(1080, resolvedFhd60.size.height)
+    assertEquals(60, resolvedFhd60.targetFps)
+    assertEquals(60, resolvedFhd60.fpsRange.upper)
+    assertTrue(resolvedFhd60.downgradeNote != null)
+
+    // 2) Camera whose AE FPS ranges top out at 30fps MUST cap targetFps to 30 even if 60 requested
+    val cam30Only = sampleCameraDeviceInfo(
+      supportedVideoFpsBySize = mapOf("1920x1080" to listOf(24, 30, 60)),
+      supportedAeFpsRanges = listOf(android.util.Range(15, 30), android.util.Range(30, 30))
+    )
+    val resolvedCapped = VideoEncoderAdvisor.resolveVideoConfig(
+      info = cam30Only,
+      desiredWidth = 1920,
+      desiredHeight = 1080,
+      desiredFps = 60,
+      desiredFormat = com.example.camera.model.VideoFormatOption.H264_AVC,
+      desiredBitrate = com.example.camera.model.VideoBitrateOption.MBPS_35,
+      autoFps = false,
+      hasActiveTenBitDynamicProfile = false,
+      isEfficientHevcToggle = false
+    )
+    assertEquals(30, resolvedCapped.targetFps)
+    assertEquals(30, resolvedCapped.fpsRange.upper)
+
+    // 3) RAW_DNG_VIDEO produces All-I high-bitrate fallback config and I-frame interval 0 in MediaFormat
+    val resolvedRawFallback = VideoEncoderAdvisor.resolveVideoConfig(
+      info = camFhd60,
+      desiredWidth = 3840,
+      desiredHeight = 2160,
+      desiredFps = 30,
+      desiredFormat = com.example.camera.model.VideoFormatOption.RAW_DNG_VIDEO,
+      desiredBitrate = com.example.camera.model.VideoBitrateOption.MBPS_35,
+      autoFps = false,
+      hasActiveTenBitDynamicProfile = true,
+      isEfficientHevcToggle = false
+    )
+    assertTrue(resolvedRawFallback.isAllIntraRawFallback)
+    assertTrue("All-I RAW 4K bitrate should be high (>=100Mbps)", resolvedRawFallback.bitrateBps >= 100_000_000)
+
+    val allIntraPlan = HardwareVideoRecorder.Companion.VideoCodecConfigurePlan(
+      mimeType = MediaFormat.MIMETYPE_VIDEO_HEVC,
+      preferredCodecName = null,
+      width = 1920,
+      height = 1080,
+      targetFps = 30,
+      bitrateBps = 75_000_000,
+      verifiedProfileLevel = null,
+      includeOperatingRate = false,
+      includeLowLatency = false,
+      includeVbrMode = false,
+      includeTenBitColorMetadata = false,
+      iFrameIntervalSec = 0
+    )
+    val allIntraFormat = HardwareVideoRecorder.buildMediaFormatForPlan(allIntraPlan)
+    assertEquals(0, allIntraFormat.getInteger(MediaFormat.KEY_I_FRAME_INTERVAL))
+  }
 }

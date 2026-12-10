@@ -15,6 +15,11 @@ class AutoEnhanceUploadWorker(
 ) : CoroutineWorker(appContext, workerParams) {
 
     override suspend fun doWork(): Result {
+        // Never compete with active Camera2 video recording for CPU/NPU/storage bandwidth
+        if (com.example.camera.engine.VideoRecordingStateGuard.isRecordingActive()) {
+            return Result.retry()
+        }
+
         val queueStore = EnhancementQueueStore(applicationContext)
         val storage = MediaStoreRepository(applicationContext)
         val prefs = applicationContext.getSharedPreferences("optic600_prefs", Context.MODE_PRIVATE)

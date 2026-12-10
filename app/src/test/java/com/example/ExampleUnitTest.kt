@@ -545,4 +545,50 @@ class ExampleUnitTest {
     assertTrue("Persistent multi-frame star should be preserved (R=$starR)", starR > 200)
     assertTrue("Single-frame white noise spike should be suppressed (R=$spikeR)", spikeR < 30)
   }
+
+  @Test
+  fun `video telemetry actualDisplayFps never reports 60 when effective or measured fps is 30`() {
+    val cappedAt30 = com.example.camera.model.VideoCaptureTelemetry(
+      requestedFps = 30,
+      measuredFps = 29.9f,
+      activeWidth = 3840,
+      activeHeight = 2160
+    )
+    assertEquals(30, cappedAt30.actualDisplayFps(isRecording = false))
+    assertEquals(30, cappedAt30.actualDisplayFps(isRecording = true))
+    assertEquals("4K", cappedAt30.actualResolutionLabel("1080P"))
+
+    // Even if 60fps was requested, if actual measured rate during recording is ~30fps, report 30 — never 60
+    val throttledRecording = com.example.camera.model.VideoCaptureTelemetry(
+      requestedFps = 60,
+      measuredFps = 29.8f,
+      activeWidth = 1920,
+      activeHeight = 1080
+    )
+    assertEquals(30, throttledRecording.actualDisplayFps(isRecording = true))
+    assertEquals("1080P", throttledRecording.actualResolutionLabel("4K"))
+
+    // Genuine 60fps recording reports 60
+    val genuine60 = com.example.camera.model.VideoCaptureTelemetry(
+      requestedFps = 60,
+      measuredFps = 59.7f,
+      activeWidth = 1920,
+      activeHeight = 1080
+    )
+    assertEquals(60, genuine60.actualDisplayFps(isRecording = true))
+  }
+
+  @Test
+  fun `raw video format option and recording state guard behave accurately`() {
+    assertTrue(com.example.camera.model.VideoFormatOption.RAW_DNG_VIDEO.isRawVideo)
+    assertFalse(com.example.camera.model.VideoFormatOption.DOLBY_VISION_HDR.isRawVideo)
+    assertEquals("RAW VIDEO", com.example.camera.model.MediaKind.RAW_VIDEO.badge)
+
+    com.example.camera.engine.VideoRecordingStateGuard.setRecordingActive(false)
+    assertFalse(com.example.camera.engine.VideoRecordingStateGuard.isRecordingActive())
+    com.example.camera.engine.VideoRecordingStateGuard.setRecordingActive(true)
+    assertTrue(com.example.camera.engine.VideoRecordingStateGuard.isRecordingActive())
+    com.example.camera.engine.VideoRecordingStateGuard.setRecordingActive(false)
+    assertFalse(com.example.camera.engine.VideoRecordingStateGuard.isRecordingActive())
+  }
 }

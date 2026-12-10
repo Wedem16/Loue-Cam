@@ -391,17 +391,21 @@ fun SettingsScreen(
             item { SettingsSectionTitle("VIDEO") }
             item {
                 SettingsGroupCard {
+                    val activeCam = uiState.activeCamera
+                    val hwMaxFps = activeCam?.maxSupportedFpsForSize(s.videoResolution.width, s.videoResolution.height)
+                        ?: s.videoFps.fps
+                    val actualSettingsFps = minOf(s.videoFps.fps, hwMaxFps)
                     SettingsNavRow(
                         icon = Icons.Outlined.VideoSettings,
                         title = "Specifications",
-                        trailingValue = "${s.videoResolution.shortLabel} [${s.videoFps.fps} fps]",
+                        trailingValue = "${s.videoResolution.shortLabel} [$actualSettingsFps fps]",
                         testTag = "setting_video_specs",
                         onClick = { activePicker = SettingsPickerDialog.VIDEO_SPECS }
                     )
                     CardDivider()
                     SettingsNavRow(
                         icon = Icons.Outlined.HdrOn,
-                        title = "Video format & HDR",
+                        title = "Video format & RAW / HDR",
                         trailingValue = s.videoFormat.shortLabel,
                         testTag = "setting_video_format",
                         onClick = { activePicker = SettingsPickerDialog.VIDEO_FORMAT }
@@ -674,11 +678,23 @@ fun SettingsScreen(
     }
 
     if (activePicker == SettingsPickerDialog.VIDEO_FORMAT) {
+        val activeCam = uiState.activeCamera
         SingleSelectSheet(
-            title = "Video Format & HDR",
-            options = VideoFormatOption.entries.map {
-                Triple(it.label, it.description, s.videoFormat == it) to {
-                    onSetVideoFormat(it)
+            title = "Video Format & RAW / HDR",
+            options = VideoFormatOption.entries.map { fmt ->
+                val desc = if (fmt.isRawVideo) {
+                    if (activeCam?.supportsRawVideo == true) {
+                        val sz = activeCam.rawVideoSize ?: activeCam.supportedRawSizes.firstOrNull()
+                        val szStr = if (sz != null) "${sz.width}×${sz.height}" else "Bayer"
+                        "Hardware CinemaDNG 16-bit Bayer sequence ($szStr · max ${activeCam.maxRawVideoFps}fps)"
+                    } else {
+                        "Hardware RAW_SENSOR unavailable on lens — uses 10-bit All-I RAW-grade fallback"
+                    }
+                } else {
+                    fmt.description
+                }
+                Triple(fmt.label, desc, s.videoFormat == fmt) to {
+                    onSetVideoFormat(fmt)
                     activePicker = SettingsPickerDialog.NONE
                 }
             },

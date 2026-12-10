@@ -132,10 +132,12 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             val isNightCapture = item.kind == MediaKind.NIGHT ||
                 stateSnapshot.activeMode == CameraMode.NIGHT
             val shouldAutoEnhance = !item.isVideo &&
+                !stateSnapshot.isRecording &&
                 item.kind !in listOf(
                     MediaKind.AI_EDIT,
                     MediaKind.BURST,
                     MediaKind.RAW_DNG,
+                    MediaKind.RAW_VIDEO,
                     MediaKind.PANORAMA
                 ) && (
                     stateSnapshot.isAiEnhanceEnabled ||
@@ -175,11 +177,17 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         }
 
         override fun onRecordingStateChanged(recording: Boolean) {
+            if (recording) {
+                // Immediately cancel any background on-device photo AI job so video encoder gets full CPU/NPU headroom
+                autoEnhanceJob?.cancel()
+                autoEnhanceJob = null
+            }
             _uiState.update {
                 it.copy(
                     isRecording = recording,
                     recordingElapsedMs = 0L,
-                    isScreenDimmedForRecording = false
+                    isScreenDimmedForRecording = false,
+                    processingBannerText = if (recording) null else it.processingBannerText
                 )
             }
             recordingTimerJob?.cancel()
@@ -277,6 +285,15 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             } else {
                 state.zoomRatio.coerceIn(0.7f, 30.0f)
             }
+            val (clampedRes, clampedFps) = clampVideoSpecToHardware(
+                cam = currentCam,
+                desiredRes = state.settings.videoResolution,
+                desiredFps = state.settings.videoFps
+            )
+            val clampedSettings = state.settings.copy(
+                videoResolution = clampedRes,
+                videoFps = clampedFps
+            )
             state.copy(
                 probedCameras = probed,
                 activeCamera = currentCam,
@@ -284,6 +301,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 flashMode = if (currentCam?.hasFlash == true) state.flashMode else FlashMode.OFF,
                 zoomRatio = clampedZoom,
                 selectedHighSpeedProfile = restoredHs,
+                settings = clampedSettings,
                 proControls = seedProDefaults(currentCam, state.proControls)
             )
         }
@@ -436,6 +454,10 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     fun selectMode(mode: CameraMode) {
         val state = _uiState.value
         if (state.isRecording) return
+        if (mode == CameraMode.VIDEO) {
+            autoEnhanceJob?.cancel()
+            autoEnhanceJob = null
+        }
         _uiState.update {
             val updated = it.copy(
                 activeMode = mode,
@@ -447,6 +469,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 showQuickControlsDrawer = false,
                 showVideoSpecPicker = false,
                 selectedProParamIndex = -1,
+                processingBannerText = if (mode == CameraMode.VIDEO) null else it.processingBannerText,
                 useFullResolution = if (mode == CameraMode.PHOTO || mode == CameraMode.PRO) {
                     it.useFullResolution
                 } else {
@@ -505,6 +528,11 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             } else {
                 camera.zoomRatioRange.start.coerceAtLeast(1.0f)
             }
+            val (clampedRes, clampedFps) = clampVideoSpecToHardware(
+                cam = camera,
+                desiredRes = state.settings.videoResolution,
+                desiredFps = state.settings.videoFps
+            )
             state.copy(
                 activeCamera = camera,
                 activeMoreSubMode = nextSubMode,
@@ -512,6 +540,10 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 flashMode = if (camera.hasFlash) state.flashMode else FlashMode.OFF,
                 zoomRatio = initialZoom,
                 selectedHighSpeedProfile = defaultHs,
+                settings = state.settings.copy(
+                    videoResolution = clampedRes,
+                    videoFps = clampedFps
+                ),
                 proControls = seedProDefaults(camera, state.proControls)
             )
         }
@@ -653,21 +685,31 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         if (state.isRecording) return
         val nextVideo = videoMode ?: !state.proControls.isVideoMode
         if (state.proControls.isVideoMode == nextVideo) return
+        if (nextVideo) {
+            autoEnhanceJob?.cancel()
+            autoEnhanceJob = null
+        }
         _uiState.update {
             val updated = it.copy(
                 activeMode = CameraMode.PRO,
                 activeMoreSubMode = MoreSubMode.NONE,
                 proControls = it.proControls.copy(isVideoMode = nextVideo),
                 showQuickControlsDrawer = false,
-                showVideoSpecPicker = false
+                showVideoSpecPicker = false,
+                processingBannerText = if (nextVideo) null else it.processingBannerText
             )
             updated.copy(activeLogProfile = computeEffectiveLogProfile(updated))
         }
         persistSessionIfEnabled()
         openActiveCamera()
+        val (effRes, effFps) = clampVideoSpecToHardware(
+            cam = state.activeCamera,
+            desiredRes = state.settings.videoResolution,
+            desiredFps = state.settings.videoFps
+        )
         postTransientStatus(
             if (nextVideo) {
-                "Pro Video ready (${state.settings.videoResolution.shortLabel} · ${state.settings.videoFps.fps}fps)"
+                "Pro Video ready (${effRes.shortLabel} · ${effFps.fps}fps)"
             } else {
                 "Pro Photo mode"
             }
@@ -883,14 +925,57 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         setNightSkyDenoiseMode(next)
     }
 
+    private fun clampVideoSpecToHardware(
+        cam: CameraDeviceInfo?,
+        desiredRes: VideoResolutionOption,
+        desiredFps: VideoFpsOption
+    ): Pair<VideoResolutionOption, VideoFpsOption> {
+        if (cam == null) return desiredRes to desiredFps
+        val resolvedRes = if (cam.supportsVideoResolution(desiredRes.width, desiredRes.height)) {
+            desiredRes
+        } else {
+            VideoResolutionOption.entries.firstOrNull {
+                cam.supportsVideoResolution(it.width, it.height)
+            } ?: VideoResolutionOption.FHD_1080
+        }
+        val supportedFps = cam.supportedFpsForResolution(resolvedRes.width, resolvedRes.height)
+        val resolvedFps = if (supportedFps.isEmpty() || supportedFps.contains(desiredFps.fps)) {
+            desiredFps
+        } else {
+            val maxSupported = supportedFps.filter { it <= desiredFps.fps }.maxOrNull()
+                ?: supportedFps.maxOrNull()
+                ?: 30
+            VideoFpsOption.entries.minByOrNull { kotlin.math.abs(it.fps - maxSupported) }
+                ?: VideoFpsOption.FPS_30
+        }
+        return resolvedRes to resolvedFps
+    }
+
     fun setVideoResolutionAndFps(res: VideoResolutionOption, fps: VideoFpsOption) {
-        updateSettings { it.copy(videoResolution = res, videoFps = fps) }
+        val cam = _uiState.value.activeCamera
+        val (clampedRes, clampedFps) = clampVideoSpecToHardware(cam, res, fps)
+        if (clampedRes != res || clampedFps != fps) {
+            postTransientStatus(
+                "${res.shortLabel} ${fps.fps}fps unsupported on Camera ${cam?.cameraId ?: "0"} — set to ${clampedRes.shortLabel} · ${clampedFps.fps}fps"
+            )
+        }
+        updateSettings { it.copy(videoResolution = clampedRes, videoFps = clampedFps) }
     }
 
     fun setVideoFormat(format: VideoFormatOption) {
         val cam = _uiState.value.activeCamera
-        if (format.isHdr10Bit && cam?.supportsTenBitHdrVideo == false) {
-            postTransientStatus("${format.shortLabel} selected (10-bit HEVC fallback if hardware lacks 10-bit camera pipeline)")
+        when {
+            format.isRawVideo && cam?.supportsRawVideo == true -> {
+                val rawSz = cam.rawVideoSize ?: cam.supportedRawSizes.firstOrNull()
+                val szStr = if (rawSz != null) "${rawSz.width}×${rawSz.height}" else "Bayer"
+                postTransientStatus("RAW Video (CinemaDNG 16-bit · $szStr · max ${cam.maxRawVideoFps}fps)")
+            }
+            format.isRawVideo -> {
+                postTransientStatus("RAW sensor unavailable on lens — 10-bit All-I RAW-grade fallback active")
+            }
+            format.isHdr10Bit && cam?.supportsTenBitHdrVideo == false -> {
+                postTransientStatus("${format.shortLabel} selected (10-bit HEVC fallback if hardware lacks 10-bit camera pipeline)")
+            }
         }
         updateSettings {
             it.copy(

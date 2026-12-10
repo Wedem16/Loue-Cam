@@ -148,8 +148,15 @@ class CameraCapabilityProber(private val context: Context) {
             val videoSizes = map?.getOutputSizes(MediaRecorder::class.java)?.toList().orEmpty()
                 .sortedByDescending { it.width.toLong() * it.height.toLong() }
 
-            val videoFpsBySize = computeSupportedFpsBySize(map, videoSizes, aeFpsRanges)
+            val previewMaxFpsBySize = computePreviewMaxFpsBySize(map, previewSizes, aeFpsRanges)
+            val videoFpsBySize = computeSupportedFpsBySize(map, videoSizes, previewSizes, previewMaxFpsBySize, aeFpsRanges)
             val videoProfiles = buildSupportedVideoProfiles(videoSizes, aeFpsRanges, videoFpsBySize)
+            val (rawVideoSize, maxRawVideoFps) = computeRawVideoCapability(
+                map = map,
+                supportsRaw = supportsRawCap,
+                rawSizes = rawSizes,
+                aeFpsRanges = aeFpsRanges
+            )
             val highSpeedProfiles = if (supportsHighSpeedCap && map != null) {
                 buildSupportedHighSpeedProfiles(map)
             } else {
@@ -228,6 +235,9 @@ class CameraCapabilityProber(private val context: Context) {
                     supportedVideoProfiles = videoProfiles,
                     supportedHighSpeedProfiles = highSpeedProfiles,
                     supportedVideoFpsBySize = videoFpsBySize,
+                    supportedPreviewMaxFpsBySize = previewMaxFpsBySize,
+                    rawVideoSize = rawVideoSize,
+                    maxRawVideoFps = maxRawVideoFps,
                     availableVideoStabilizationModes = stabModes,
                     isoRange = chars.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE),
                     exposureTimeRangeNs = chars.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE),
@@ -273,12 +283,66 @@ class CameraCapabilityProber(private val context: Context) {
         }
     }
 
+    private fun computePreviewMaxFpsBySize(
+        map: StreamConfigurationMap?,
+        previewSizes: List<Size>,
+        aeFpsRanges: List<Range<Int>>
+    ): Map<String, Int> {
+        val aeMaxFps = aeFpsRanges.maxOfOrNull { it.upper } ?: 30
+        val out = linkedMapOf<String, Int>()
+        for (sz in previewSizes) {
+            val minDurNs = runCatching {
+                map?.getOutputMinFrameDuration(SurfaceTexture::class.java, sz) ?: 0L
+            }.getOrDefault(0L)
+            val fpsCap = if (minDurNs > 0L) {
+                val rawFps = (1_000_000_000.0 / minDurNs.toDouble()).roundToInt()
+                if (rawFps >= 56) 60 else rawFps
+            } else {
+                aeMaxFps
+            }
+            out["${sz.width}x${sz.height}"] = minOf(aeMaxFps, fpsCap)
+        }
+        return out
+    }
+
+    private fun computeRawVideoCapability(
+        map: StreamConfigurationMap?,
+        supportsRaw: Boolean,
+        rawSizes: List<Size>,
+        aeFpsRanges: List<Range<Int>>
+    ): Pair<Size?, Int> {
+        if (!supportsRaw || rawSizes.isEmpty()) return null to 0
+        // Prefer a 16:9 or 4:3 RAW_SENSOR size >= 1920px wide with lowest pixel count for sustained DNG frame rate
+        val preferred = rawSizes
+            .filter { it.width >= 1920 && it.height >= 1080 }
+            .minByOrNull { it.width.toLong() * it.height.toLong() }
+            ?: rawSizes.minByOrNull { it.width.toLong() * it.height.toLong() }
+            ?: rawSizes.first()
+        val aeMaxFps = aeFpsRanges.maxOfOrNull { it.upper } ?: 30
+        val minDurNs = runCatching {
+            map?.getOutputMinFrameDuration(ImageFormat.RAW_SENSOR, preferred) ?: 0L
+        }.getOrDefault(0L)
+        val stallDurNs = runCatching {
+            map?.getOutputStallDuration(ImageFormat.RAW_SENSOR, preferred) ?: 0L
+        }.getOrDefault(0L)
+        val effectiveFrameNs = maxOf(minDurNs, stallDurNs)
+        val sensorRawFps = if (effectiveFrameNs > 0L) {
+            (1_000_000_000.0 / effectiveFrameNs.toDouble()).roundToInt().coerceIn(5, 30)
+        } else {
+            minOf(aeMaxFps, 24)
+        }
+        return preferred to minOf(aeMaxFps, sensorRawFps).coerceIn(5, 30)
+    }
+
     private fun computeSupportedFpsBySize(
         map: StreamConfigurationMap?,
         videoSizes: List<Size>,
+        previewSizes: List<Size>,
+        previewMaxFpsBySize: Map<String, Int>,
         aeFpsRanges: List<Range<Int>>
     ): Map<String, List<Int>> {
         val aeMaxFps = aeFpsRanges.maxOfOrNull { it.upper } ?: 30
+        val has60FpsAeRange = aeFpsRanges.any { it.upper >= 60 }
         val targets = listOf(Size(3840, 2160), Size(1920, 1080), Size(1280, 720))
         val out = linkedMapOf<String, List<Int>>()
         for (target in targets) {
@@ -291,14 +355,23 @@ class CameraCapabilityProber(private val context: Context) {
             } else {
                 aeMaxFps
             }
+            // Verify a synchronized Preview (SurfaceTexture) stream exists that can ALSO sustain 60fps
+            val targetAspect = matched.width.toFloat() / matched.height.coerceAtLeast(1).toFloat()
+            val previewFpsCapForAspect = previewSizes
+                .filter { p ->
+                    val pAspect = p.width.toFloat() / p.height.coerceAtLeast(1).toFloat()
+                    abs(pAspect - targetAspect) <= 0.12f && p.width <= matched.width && p.width <= 1920
+                }
+                .maxOfOrNull { p -> previewMaxFpsBySize["${p.width}x${p.height}"] ?: 30 }
+                ?: aeMaxFps
             val encoderFpsCap = VideoEncoderAdvisor.maxHardwareEncoderFps(matched.width, matched.height)
-            // Tolerate small sensor jitter around 16.7ms (58fps+ counts as 60fps capable)
+            // Tolerate small sensor jitter around 16.7ms (56fps+ counts as 60fps capable)
             val normalizedCamCap = if (sensorFpsCap >= 56) 60 else sensorFpsCap
-            val effectiveMax = minOf(aeMaxFps, normalizedCamCap, encoderFpsCap)
+            val effectiveMax = minOf(aeMaxFps, normalizedCamCap, previewFpsCapForAspect, encoderFpsCap)
             val fpsOptions = buildList {
                 if (aeFpsRanges.any { it.upper >= 24 } || effectiveMax >= 24) add(24)
                 add(30)
-                if (effectiveMax >= 60 && aeFpsRanges.any { it.upper >= 60 }) add(60)
+                if (effectiveMax >= 60 && has60FpsAeRange) add(60)
             }.distinct()
             out["${matched.width}x${matched.height}"] = fpsOptions
         }

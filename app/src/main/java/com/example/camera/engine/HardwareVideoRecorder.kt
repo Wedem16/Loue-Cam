@@ -62,7 +62,8 @@ class HardwareVideoRecorder {
             val includeOperatingRate: Boolean,
             val includeLowLatency: Boolean,
             val includeVbrMode: Boolean,
-            val includeTenBitColorMetadata: Boolean
+            val includeTenBitColorMetadata: Boolean,
+            val iFrameIntervalSec: Int = 1
         )
 
         internal fun buildMediaFormatForPlan(plan: VideoCodecConfigurePlan): MediaFormat {
@@ -70,7 +71,7 @@ class HardwareVideoRecorder {
                 setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
                 setInteger(MediaFormat.KEY_BIT_RATE, plan.bitrateBps)
                 setInteger(MediaFormat.KEY_FRAME_RATE, plan.targetFps)
-                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, plan.iFrameIntervalSec)
 
                 if (plan.includeVbrMode) {
                     setInteger(
@@ -180,7 +181,9 @@ class HardwareVideoRecorder {
         enableAudio: Boolean,
         hasAudioPermission: Boolean,
         noiseReductionAudio: Boolean,
-        isTimeLapseMode: Boolean
+        isTimeLapseMode: Boolean,
+        supportedAeFpsRanges: List<Range<Int>> = emptyList(),
+        autoFps: Boolean = false
     ): Result<Surface> = runCatching {
         val encHandler = ensureEncoderThread()
         synchronized(lock) {
@@ -190,7 +193,13 @@ class HardwareVideoRecorder {
             releaseCodecsOnlyLocked()
 
             val surface = getOrCreatePersistentSurface(config.size.width, config.size.height)
-            val configured = createConfiguredVideoCodec(config, surface, encHandler)
+            val configured = createConfiguredVideoCodec(
+                config = config,
+                surface = surface,
+                encHandler = encHandler,
+                supportedAeFpsRanges = supportedAeFpsRanges,
+                autoFps = autoFps
+            )
             videoCodec = configured.codec
             preparedConfig = configured.effectiveConfig
             includeAudio = enableAudio && hasAudioPermission && !isTimeLapseMode
@@ -269,7 +278,8 @@ class HardwareVideoRecorder {
             includeOperatingRate = config.isHardwareAccelerated && config.targetFps >= 60,
             includeLowLatency = true,
             includeVbrMode = true,
-            includeTenBitColorMetadata = config.useTenBitProfile
+            includeTenBitColorMetadata = config.useTenBitProfile,
+            iFrameIntervalSec = if (config.isAllIntraRawFallback) 0 else 1
         ) to "primary-verified"
 
         // Tier 2: Requested mime/codec with stripped baseline keys (avoids driver BAD_VALUE on profile/latency/operating-rate)
@@ -422,7 +432,9 @@ class HardwareVideoRecorder {
     private fun createConfiguredVideoCodec(
         config: ResolvedVideoEncoderConfig,
         surface: Surface,
-        encHandler: Handler
+        encHandler: Handler,
+        supportedAeFpsRanges: List<Range<Int>> = emptyList(),
+        autoFps: Boolean = false
     ): ConfiguredCodecResult {
         val plans = buildAttemptPlans(config)
         var lastError: Throwable? = null
@@ -447,19 +459,36 @@ class HardwareVideoRecorder {
                 val actualInfo = runCatching { codec.codecInfo }.getOrNull()
                 val isHw = actualInfo?.let { VideoEncoderAdvisor.isCodecHardwareAccelerated(it) }
                     ?: config.isHardwareAccelerated
+                val effectiveFpsRange = when {
+                    supportedAeFpsRanges.isNotEmpty() -> VideoEncoderAdvisor.selectAeTargetFpsRange(
+                        supportedRanges = supportedAeFpsRanges,
+                        desiredFps = validatedPlan.targetFps,
+                        autoFps = autoFps
+                    )
+                    validatedPlan.targetFps == config.targetFps -> config.fpsRange
+                    else -> Range(validatedPlan.targetFps, validatedPlan.targetFps)
+                }
+                val trueTargetFps = minOf(validatedPlan.targetFps, effectiveFpsRange.upper)
+                val fallbackNote = when {
+                    config.downgradeNote != null -> config.downgradeNote
+                    trueTargetFps < config.targetFps || validatedPlan.width != config.size.width ->
+                        "Encoder active at ${validatedPlan.width}×${validatedPlan.height} @ ${trueTargetFps}fps"
+                    else -> null
+                }
                 val effectiveConfig = config.copy(
                     mimeType = validatedPlan.mimeType,
                     codecName = actualInfo?.name ?: rawPlan.preferredCodecName ?: config.codecName,
                     isHardwareAccelerated = isHw,
                     size = Size(validatedPlan.width, validatedPlan.height),
-                    targetFps = validatedPlan.targetFps,
-                    fpsRange = Range(validatedPlan.targetFps, validatedPlan.targetFps),
+                    targetFps = trueTargetFps,
+                    fpsRange = effectiveFpsRange,
                     bitrateBps = validatedPlan.bitrateBps,
                     useTenBitProfile = validatedPlan.includeTenBitColorMetadata &&
-                        validatedPlan.verifiedProfileLevel != null
+                        validatedPlan.verifiedProfileLevel != null,
+                    downgradeNote = fallbackNote
                 )
                 if (tierTag != "primary-verified") {
-                    Log.i(TAG, "Video encoder configured via fallback tier '$tierTag': ${effectiveConfig.codecName} ${validatedPlan.width}x${validatedPlan.height}@${validatedPlan.targetFps}fps")
+                    Log.i(TAG, "Video encoder configured via fallback tier '$tierTag': ${effectiveConfig.codecName} ${validatedPlan.width}x${validatedPlan.height}@${trueTargetFps}fps")
                 }
                 return ConfiguredCodecResult(codec, effectiveConfig)
             } catch (t: Throwable) {
@@ -541,7 +570,9 @@ class HardwareVideoRecorder {
         enableAudio: Boolean,
         hasAudioPermission: Boolean,
         noiseReductionAudio: Boolean,
-        isTimeLapseMode: Boolean
+        isTimeLapseMode: Boolean,
+        supportedAeFpsRanges: List<Range<Int>> = emptyList(),
+        autoFps: Boolean = false
     ): Result<Unit> = runCatching {
         val encHandler = ensureEncoderThread()
         synchronized(lock) {
@@ -555,7 +586,13 @@ class HardwareVideoRecorder {
             if (needsPrepare) {
                 releaseCodecsOnlyLocked()
                 val surface = getOrCreatePersistentSurface(config.size.width, config.size.height)
-                val configured = createConfiguredVideoCodec(config, surface, encHandler)
+                val configured = createConfiguredVideoCodec(
+                    config = config,
+                    surface = surface,
+                    encHandler = encHandler,
+                    supportedAeFpsRanges = supportedAeFpsRanges,
+                    autoFps = autoFps
+                )
                 videoCodec = configured.codec
                 preparedConfig = configured.effectiveConfig
                 includeAudio = enableAudio && hasAudioPermission && !isTimeLapseMode
@@ -621,10 +658,23 @@ class HardwareVideoRecorder {
     private fun startAudioLoopLocked() {
         val rec = audioRecord ?: return
         val aCodec = audioCodec ?: return
-        aCodec.start()
-        rec.startRecording()
 
+        // Start AudioCodec + AudioRecord inside the dedicated audio thread so video recording start has ZERO audio-init lag
         audioThread = Thread({
+            val startedOk = runCatching {
+                aCodec.start()
+                rec.startRecording()
+            }.isSuccess
+            if (!startedOk) {
+                synchronized(lock) {
+                    includeAudio = false
+                    val muxer = mediaMuxer
+                    if (muxer != null && !muxerStarted.get() && videoTrackIndex >= 0) {
+                        tryStartMuxerAndFlushLocked(muxer)
+                    }
+                }
+                return@Thread
+            }
             val pcmBuf = ByteArray(2048)
             val aOutInfo = MediaCodec.BufferInfo()
             var lastAudioOutPts = -1L

@@ -117,6 +117,7 @@ import com.example.ui.theme.RecordCrimson
 import com.example.ui.theme.SettingsCardSurface
 import com.example.ui.theme.SlateBorder
 import com.example.ui.theme.StudioAmber
+import com.example.ui.theme.TelemetryEmerald
 
 @Composable
 fun CameraScreen(
@@ -783,14 +784,23 @@ private fun CameraViewfinderArea(
                     )
                 }
 
-                // Compact Live Video Frame Rate & Drop Rate HUD during active recording
-                if (uiState.isRecording && uiState.liveVideoTelemetry.measuredFps > 0f) {
+                // Compact Live Video Resolution, Actual Frame Rate & Drop Rate HUD during active recording
+                if (uiState.isRecording) {
                     val vt = uiState.liveVideoTelemetry
-                    val fpsTxt = String.format(java.util.Locale.US, "%.1f fps", vt.measuredFps)
+                    val resTxt = vt.actualResolutionLabel(uiState.settings.videoResolution.shortLabel)
+                    val fpsTxt = if (vt.measuredFps >= 1f) {
+                        String.format(java.util.Locale.US, "%.1f fps", vt.measuredFps.coerceAtMost(vt.requestedFps.toFloat()))
+                    } else {
+                        "${vt.actualDisplayFps(isRecording = true)} fps"
+                    }
                     val dropTxt = String.format(java.util.Locale.US, "%.1f%% drop", vt.droppedPercent)
-                    val accelTxt = if (vt.isHardwareAccelerated) "HW" else "SW"
+                    val modeTxt = when {
+                        vt.isRawVideo -> "RAW DNG (${vt.rawFramesWritten}f)"
+                        vt.isHardwareAccelerated -> "HW"
+                        else -> "SW"
+                    }
                     Text(
-                        text = "$fpsTxt · $dropTxt · $accelTxt · ${vt.thermalStatusLabel}",
+                        text = "$resTxt · $fpsTxt · $dropTxt · $modeTxt · ${vt.thermalStatusLabel}",
                         style = MaterialTheme.typography.labelSmall,
                         color = CrispOffWhite,
                         modifier = Modifier
@@ -798,7 +808,11 @@ private fun CameraViewfinderArea(
                             .padding(10.dp)
                             .clip(RoundedCornerShape(8.dp))
                             .background(Color(0xA6000000))
-                            .border(1.dp, StudioAmber.copy(alpha = 0.55f), RoundedCornerShape(8.dp))
+                            .border(
+                                1.dp,
+                                if (vt.isRawVideo) TelemetryEmerald.copy(alpha = 0.7f) else StudioAmber.copy(alpha = 0.55f),
+                                RoundedCornerShape(8.dp)
+                            )
                             .padding(horizontal = 8.dp, vertical = 4.dp)
                             .testTag("video_live_fps_badge")
                     )
@@ -883,6 +897,9 @@ private fun CameraViewfinderArea(
                 if (uiState.isRecording) {
                     val totalSec = uiState.recordingElapsedMs / 1000L
                     val timeStr = String.format(java.util.Locale.US, "%02d:%02d", totalSec / 60L, totalSec % 60L)
+                    val vt = uiState.liveVideoTelemetry
+                    val actualRes = if (vt.isRawVideo) "RAW DNG" else vt.actualResolutionLabel(uiState.settings.videoResolution.shortLabel)
+                    val actualFps = vt.actualDisplayFps(isRecording = true)
                     Box(
                         modifier = Modifier
                             .size(8.dp)
@@ -890,7 +907,7 @@ private fun CameraViewfinderArea(
                             .background(RecordCrimson)
                     )
                     Text(
-                        text = "REC $timeStr",
+                        text = "REC $timeStr · $actualRes · ${actualFps}fps",
                         style = MaterialTheme.typography.labelLarge,
                         color = CrispOffWhite,
                         fontWeight = FontWeight.SemiBold,

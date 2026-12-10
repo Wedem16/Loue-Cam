@@ -28,8 +28,17 @@ data class ResolvedVideoEncoderConfig(
     val bitrateBps: Int,
     val useTenBitProfile: Boolean,
     val isWebm: Boolean,
+    val isAllIntraRawFallback: Boolean = false,
     val downgradeNote: String? = null
-)
+) {
+    val resolutionShortLabel: String
+        get() = when {
+            size.width >= 3840 || size.height >= 3840 -> "4K"
+            size.width >= 1920 || size.height >= 1920 -> "1080P"
+            size.width >= 1280 || size.height >= 1280 -> "720P"
+            else -> "${minOf(size.width, size.height)}P"
+        }
+}
 
 object VideoEncoderAdvisor {
 
@@ -121,6 +130,8 @@ object VideoEncoderAdvisor {
             }
         }
 
+        val isAllIntraRawFallback = desiredFormat.isRawVideo
+
         // Resolve MIME cleanly with hardware fallback
         val wantsVp9 = desiredFormat == VideoFormatOption.VP9_WEBM &&
             findBestHardwareEncoder(MediaFormat.MIMETYPE_VIDEO_VP9, chosenSize.width, chosenSize.height, chosenFps) != null
@@ -128,7 +139,7 @@ object VideoEncoderAdvisor {
             Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE &&
             findBestHardwareEncoder("video/av01", chosenSize.width, chosenSize.height, chosenFps) != null
         val wantsHevc = (!wantsVp9 && !wantsAv1) &&
-            (desiredFormat.usesHevc || isEfficientHevcToggle ||
+            (desiredFormat.usesHevc || isAllIntraRawFallback || isEfficientHevcToggle ||
                 desiredFormat == VideoFormatOption.AV1_HDR || desiredFormat == VideoFormatOption.VP9_WEBM)
 
         val candidateMime = when {
@@ -187,10 +198,19 @@ object VideoEncoderAdvisor {
             desiredFps = chosenFps,
             autoFps = autoFps
         )
-        val rawBitrate = if (desiredBitrate.bps > 0) {
-            desiredBitrate.bps
-        } else {
-            recommendedBitrateBps(chosenSize.width, chosenSize.height, chosenFps, resolvedMime)
+        // Never report targetFps higher than the hardware AE range upper bound
+        if (selectedRange.upper < chosenFps) {
+            chosenFps = selectedRange.upper
+            downgradeNote = downgradeNote ?: "Sensor AE FPS range capped at ${selectedRange.upper}fps"
+        }
+
+        val rawBitrate = when {
+            isAllIntraRawFallback -> {
+                val allIBase = if (chosenSize.width >= 3840) 140_000_000 else 75_000_000
+                if (desiredBitrate.bps > allIBase) desiredBitrate.bps else allIBase
+            }
+            desiredBitrate.bps > 0 -> desiredBitrate.bps
+            else -> recommendedBitrateBps(chosenSize.width, chosenSize.height, chosenFps, resolvedMime)
         }
         val clampedBitrate = videoCaps?.bitrateRange?.let { range ->
             rawBitrate.coerceIn(range.lower, range.upper)
@@ -201,7 +221,7 @@ object VideoEncoderAdvisor {
         }
         val allowTenBit = hasActiveTenBitDynamicProfile &&
             resolvedMime == MediaFormat.MIMETYPE_VIDEO_HEVC &&
-            desiredFormat.isHdr10Bit &&
+            (desiredFormat.isHdr10Bit || isAllIntraRawFallback) &&
             findSupportedProfileLevel(
                 codecCaps,
                 resolvedMime,
@@ -218,6 +238,7 @@ object VideoEncoderAdvisor {
             bitrateBps = clampedBitrate,
             useTenBitProfile = allowTenBit,
             isWebm = wantsVp9,
+            isAllIntraRawFallback = isAllIntraRawFallback,
             downgradeNote = downgradeNote
         )
     }

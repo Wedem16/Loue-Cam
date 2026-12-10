@@ -209,6 +209,79 @@ class MediaStoreRepository(private val context: Context) {
         }
     }
 
+    fun saveRawVideoDngFrame(
+        sequenceFolderName: String,
+        frameIndex: Int,
+        characteristics: CameraCharacteristics,
+        captureResult: CaptureResult,
+        rawImage: Image,
+        orientationDeg: Int
+    ): Pair<Uri, String>? {
+        val fileName = String.format(Locale.US, "FRAME_%06d.dng", frameIndex)
+        val resolver = context.contentResolver
+
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val values = ContentValues().apply {
+                put(MediaStore.Images.Media.DISPLAY_NAME, fileName)
+                put(MediaStore.Images.Media.MIME_TYPE, "image/x-adobe-dng")
+                put(
+                    MediaStore.Images.Media.RELATIVE_PATH,
+                    "${Environment.DIRECTORY_DCIM}/Optic600/$sequenceFolderName"
+                )
+                put(MediaStore.Images.Media.IS_PENDING, 1)
+            }
+            val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+                ?: return null
+            try {
+                resolver.openOutputStream(uri)?.use { out ->
+                    val dngCreator = DngCreator(characteristics, captureResult)
+                    try {
+                        dngCreator.setOrientation(exifOrientationFromDegrees(orientationDeg))
+                        dngCreator.writeImage(out, rawImage)
+                    } finally {
+                        dngCreator.close()
+                    }
+                }
+                values.clear()
+                values.put(MediaStore.Images.Media.IS_PENDING, 0)
+                resolver.update(uri, values, null, null)
+                uri to fileName
+            } catch (_: Exception) {
+                runCatching { resolver.delete(uri, null, null) }
+                null
+            }
+        } else {
+            val dir = File(
+                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DCIM),
+                "Optic600/$sequenceFolderName"
+            )
+            if (!dir.exists()) dir.mkdirs()
+            val file = File(dir, fileName)
+            try {
+                FileOutputStream(file).use { out ->
+                    val dngCreator = DngCreator(characteristics, captureResult)
+                    try {
+                        dngCreator.setOrientation(exifOrientationFromDegrees(orientationDeg))
+                        dngCreator.writeImage(out, rawImage)
+                    } finally {
+                        dngCreator.close()
+                    }
+                }
+                val values = ContentValues().apply {
+                    put(MediaStore.Images.Media.DISPLAY_NAME, fileName)
+                    put(MediaStore.Images.Media.MIME_TYPE, "image/x-adobe-dng")
+                    @Suppress("DEPRECATION")
+                    put(MediaStore.Images.Media.DATA, file.absolutePath)
+                }
+                val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+                    ?: Uri.fromFile(file)
+                uri to fileName
+            } catch (_: Exception) {
+                null
+            }
+        }
+    }
+
     fun createVideoOutputTarget(
         prefix: String = "OPTIC600_VID",
         mimeType: String = "video/mp4",

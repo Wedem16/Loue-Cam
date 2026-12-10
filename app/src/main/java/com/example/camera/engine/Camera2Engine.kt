@@ -102,6 +102,8 @@ class Camera2Engine(
     private val openCloseLock = Semaphore(1)
     private val actionSound = MediaActionSound()
     private val hwVideoRecorder = HardwareVideoRecorder()
+    private val rawVideoRecorder = RawVideoRecorder(storage)
+    private val recordingTransitionInFlight = AtomicBoolean(false)
     @Volatile private var shutterSoundLoadedAtMs = 0L
     @Volatile private var lastShutterSoundPlayedMs = 0L
 
@@ -130,6 +132,10 @@ class Camera2Engine(
     private var activePersistentVideoSurface: Surface? = null
     private var activeVideoEncoderConfig: ResolvedVideoEncoderConfig? = null
     private var usingHardwareCodecRecorder = false
+    @Volatile private var isRawVideoSession = false
+    @Volatile private var activeRawVideoSize: Size? = null
+    @Volatile private var activeRawVideoTargetFps: Int = 24
+    private var rawVideoReader: ImageReader? = null
     private var recordPressRealtimeMs = 0L
     private var firstRecordedFrameSeen = false
     private var startupLatencyMs = 0L
@@ -146,7 +152,7 @@ class Camera2Engine(
 
     private var mediaRecorder: MediaRecorder? = null
     private var activeVideoTarget: VideoOutputTarget? = null
-    private var isRecordingVideo = false
+    @Volatile private var isRecordingVideo = false
     private var isSlowMoSession = false
     @Volatile private var isStillReaderHeic = false
 
@@ -453,10 +459,14 @@ class Camera2Engine(
             if (isRecordingVideo) {
                 stopVideoRecordingInternal(discard = true)
             }
+            VideoRecordingStateGuard.setRecordingActive(false)
             closeSessionAndReaders()
             hwVideoRecorder.releaseAll()
+            rawVideoRecorder.release()
             activePersistentVideoSurface = null
             activeVideoEncoderConfig = null
+            isRawVideoSession = false
+            activeRawVideoSize = null
             try {
                 cameraDevice?.close()
             } catch (_: Exception) {
@@ -488,8 +498,11 @@ class Camera2Engine(
         jpegReader = null
         rawReader?.close()
         rawReader = null
+        rawVideoReader?.close()
+        rawVideoReader = null
         lumaReader?.close()
         lumaReader = null
+        isRawVideoSession = false
         if (!isRecordingVideo) {
             try {
                 mediaRecorder?.reset()
@@ -553,7 +566,143 @@ class Camera2Engine(
             activeHighSpeedProfile != null
         val isVideo = isVideoCategory()
 
-        val previewSize = chooseOptimalPreviewSize(info, isVideo)
+        if (isSlowMo) {
+            val previewSize = chooseSynchronizedVideoPreviewSize(
+                info = info,
+                targetVideoSize = activeHighSpeedProfile!!.size,
+                targetFps = activeHighSpeedProfile!!.targetFps
+            )
+            texture.setDefaultBufferSize(previewSize.width, previewSize.height)
+            val pSurface = Surface(texture)
+            previewSurface = pSurface
+            callbacks.onPreviewSizeChosen(
+                previewSize,
+                info.sensorOrientationDeg,
+                info.facing == LensFacing.FRONT
+            )
+            createHighSpeedPreviewSession(device, pSurface, activeHighSpeedProfile!!, handler, expectedGeneration)
+            return
+        }
+
+        isSlowMoSession = false
+        val isTimeLapse = currentMode == CameraMode.MORE && currentSubMode == MoreSubMode.TIME_LAPSE
+        val isSlowMoFallback = currentMode == CameraMode.MORE && currentSubMode == MoreSubMode.SLOW_MO
+        val useHardwareRawVideo = isVideo &&
+            settingsState.videoFormat == VideoFormatOption.RAW_DNG_VIDEO &&
+            info.supportsRawVideo &&
+            currentCharacteristics != null
+
+        // Step 1: Resolve VideoCapture / RAW Video config FIRST so Preview is 100% synchronized to exact size, aspect, & FPS!
+        var dynamicProfile: Long? = null
+        val synchronizedVideoSize: Size
+        val synchronizedVideoFps: Int
+
+        if (useHardwareRawVideo) {
+            isRawVideoSession = true
+            activePersistentVideoSurface = null
+            activeVideoEncoderConfig = null
+            val rawSize = info.rawVideoSize ?: info.supportedRawSizes.first()
+            val rawFps = info.maxRawVideoFps.coerceIn(5, minOf(settingsState.videoFps.fps, 30))
+            activeRawVideoSize = rawSize
+            activeRawVideoTargetFps = rawFps
+            synchronizedVideoSize = rawSize
+            synchronizedVideoFps = rawFps
+            callbacks.onVideoTelemetryUpdated(
+                VideoCaptureTelemetry(
+                    requestedFps = rawFps,
+                    measuredFps = 0f,
+                    encoderName = "CinemaDNG 16-bit Bayer",
+                    thermalStatusLabel = VideoEncoderAdvisor.currentThermalStatusLabel(context),
+                    isHardwareAccelerated = true,
+                    activeWidth = rawSize.width,
+                    activeHeight = rawSize.height,
+                    activeResolutionLabel = "${rawSize.width}×${rawSize.height}",
+                    activeFormatLabel = "RAW DNG",
+                    isRawVideo = true
+                )
+            )
+        } else if (isVideo) {
+            isRawVideoSession = false
+            activeRawVideoSize = null
+            dynamicProfile = resolveDynamicRangeProfile(info, isVideo = true)
+            val resolvedCfg = VideoEncoderAdvisor.resolveVideoConfig(
+                info = info,
+                desiredWidth = settingsState.videoResolution.width,
+                desiredHeight = settingsState.videoResolution.height,
+                desiredFps = if (isSlowMoFallback) 60 else settingsState.videoFps.fps,
+                desiredFormat = settingsState.videoFormat,
+                desiredBitrate = settingsState.videoBitrate,
+                autoFps = settingsState.autoFps && !isSlowMoFallback,
+                hasActiveTenBitDynamicProfile = dynamicProfile != null,
+                isEfficientHevcToggle = settingsState.efficientVideoFormat
+            )
+            val hasAudioPerm = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.RECORD_AUDIO
+            ) == PackageManager.PERMISSION_GRANTED
+            val prewarmRes = hwVideoRecorder.prewarmEncoder(
+                config = resolvedCfg,
+                enableAudio = !settingsState.muteAudioAndShutter && !isTimeLapse,
+                hasAudioPermission = hasAudioPerm,
+                noiseReductionAudio = settingsState.audioNoiseReduction,
+                isTimeLapseMode = isTimeLapse,
+                supportedAeFpsRanges = info.supportedAeFpsRanges,
+                autoFps = settingsState.autoFps && !isSlowMoFallback
+            )
+            val effectiveCfg = hwVideoRecorder.currentPreparedConfig() ?: resolvedCfg
+            activeVideoEncoderConfig = effectiveCfg
+            val persistentSurface = prewarmRes.getOrNull()
+            activePersistentVideoSurface = if (persistentSurface != null && persistentSurface.isValid) {
+                persistentSurface
+            } else {
+                null
+            }
+            synchronizedVideoSize = effectiveCfg.size
+            synchronizedVideoFps = effectiveCfg.targetFps
+
+            val activeFmtLabel = if (effectiveCfg.isAllIntraRawFallback) {
+                "RAW All-I"
+            } else {
+                settingsState.videoFormat.shortLabel
+            }
+            val downgradeMsg = effectiveCfg.downgradeNote ?: if (effectiveCfg.isAllIntraRawFallback) {
+                "Hardware RAW_SENSOR unavailable on Camera ${info.cameraId} — All-I RAW-grade mode active"
+            } else {
+                null
+            }
+            if (downgradeMsg != null) {
+                callbacks.onError(downgradeMsg)
+            }
+            callbacks.onVideoTelemetryUpdated(
+                VideoCaptureTelemetry(
+                    requestedFps = effectiveCfg.targetFps,
+                    measuredFps = 0f,
+                    encoderName = effectiveCfg.codecName ?: "HW MediaCodec",
+                    thermalStatusLabel = VideoEncoderAdvisor.currentThermalStatusLabel(context),
+                    isHardwareAccelerated = effectiveCfg.isHardwareAccelerated,
+                    activeWidth = effectiveCfg.size.width,
+                    activeHeight = effectiveCfg.size.height,
+                    activeResolutionLabel = effectiveCfg.resolutionShortLabel,
+                    activeFormatLabel = activeFmtLabel,
+                    isRawVideo = false,
+                    downgradeReason = downgradeMsg
+                )
+            )
+        } else {
+            isRawVideoSession = false
+            activeRawVideoSize = null
+            activePersistentVideoSurface = null
+            activeVideoEncoderConfig = null
+            synchronizedVideoSize = choosePhotoOutputSize(info)
+            synchronizedVideoFps = 30
+        }
+
+        // Step 2: Configure Preview Surface synchronized with resolved VideoCapture / Photo target
+        val previewSize = if (isVideo) {
+            chooseSynchronizedVideoPreviewSize(info, synchronizedVideoSize, synchronizedVideoFps)
+        } else {
+            chooseOptimalPreviewSize(info, isVideo = false)
+        }
         texture.setDefaultBufferSize(previewSize.width, previewSize.height)
         val pSurface = Surface(texture)
         previewSurface = pSurface
@@ -563,17 +712,11 @@ class Camera2Engine(
             info.facing == LensFacing.FRONT
         )
 
-        if (isSlowMo) {
-            createHighSpeedPreviewSession(device, pSurface, activeHighSpeedProfile!!, handler, expectedGeneration)
-            return
-        }
-
-        isSlowMoSession = false
         val outputs = mutableListOf<Surface>(pSurface)
         val effectiveFmt = effectivePhotoFormat()
 
         if (!isVideo) {
-            val photoSize = choosePhotoOutputSize(info)
+            val photoSize = synchronizedVideoSize
             val useNativeHeic = effectiveFmt == PhotoFormatOption.HEIC_HIGH_EFFICIENCY &&
                 Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
                 info.supportsHeicPhoto
@@ -628,59 +771,29 @@ class Camera2Engine(
             }
             lumaReader = yuvReader
             outputs.add(yuvReader.surface)
-        }
-
-        val dynamicProfile = resolveDynamicRangeProfile(info, isVideo)
-
-        if (isVideo) {
-            val isTimeLapse = currentMode == CameraMode.MORE && currentSubMode == MoreSubMode.TIME_LAPSE
-            val resolvedCfg = VideoEncoderAdvisor.resolveVideoConfig(
-                info = info,
-                desiredWidth = settingsState.videoResolution.width,
-                desiredHeight = settingsState.videoResolution.height,
-                desiredFps = if (currentMode == CameraMode.MORE && currentSubMode == MoreSubMode.SLOW_MO) 60 else settingsState.videoFps.fps,
-                desiredFormat = settingsState.videoFormat,
-                desiredBitrate = settingsState.videoBitrate,
-                autoFps = settingsState.autoFps,
-                hasActiveTenBitDynamicProfile = dynamicProfile != null,
-                isEfficientHevcToggle = settingsState.efficientVideoFormat
-            )
-            activeVideoEncoderConfig = resolvedCfg
-            val hasAudioPerm = ContextCompat.checkSelfPermission(
-                context,
-                Manifest.permission.RECORD_AUDIO
-            ) == PackageManager.PERMISSION_GRANTED
-            val prewarmRes = hwVideoRecorder.prewarmEncoder(
-                config = resolvedCfg,
-                enableAudio = !settingsState.muteAudioAndShutter && !isTimeLapse,
-                hasAudioPermission = hasAudioPerm,
-                noiseReductionAudio = settingsState.audioNoiseReduction,
-                isTimeLapseMode = isTimeLapse
-            )
-            val effectiveCfg = hwVideoRecorder.currentPreparedConfig() ?: resolvedCfg
-            activeVideoEncoderConfig = effectiveCfg
-            val persistentSurface = prewarmRes.getOrNull()
-            if (persistentSurface != null && persistentSurface.isValid) {
-                activePersistentVideoSurface = persistentSurface
-                outputs.add(persistentSurface)
-            } else {
-                activePersistentVideoSurface = null
+        } else if (useHardwareRawVideo) {
+            val rawSize = activeRawVideoSize ?: synchronizedVideoSize
+            val rVideoReader = ImageReader.newInstance(
+                rawSize.width,
+                rawSize.height,
+                ImageFormat.RAW_SENSOR,
+                6
+            ).apply {
+                setOnImageAvailableListener({ reader ->
+                    val image = reader.acquireNextImage() ?: return@setOnImageAvailableListener
+                    if (isRecordingVideo && isRawVideoSession) {
+                        rawVideoRecorder.onRawImageAvailable(image)
+                    } else {
+                        runCatching { image.close() }
+                    }
+                }, handler)
             }
-            if (effectiveCfg.downgradeNote != null) {
-                callbacks.onError(effectiveCfg.downgradeNote)
-            }
-            callbacks.onVideoTelemetryUpdated(
-                VideoCaptureTelemetry(
-                    requestedFps = effectiveCfg.targetFps,
-                    measuredFps = 0f,
-                    encoderName = effectiveCfg.codecName ?: "HW MediaCodec",
-                    thermalStatusLabel = VideoEncoderAdvisor.currentThermalStatusLabel(context),
-                    isHardwareAccelerated = effectiveCfg.isHardwareAccelerated
-                )
-            )
+            rawVideoReader = rVideoReader
+            outputs.add(rVideoReader.surface)
         } else {
-            activePersistentVideoSurface = null
-            activeVideoEncoderConfig = null
+            activePersistentVideoSurface?.let { ps ->
+                if (ps.isValid) outputs.add(ps)
+            }
         }
 
         val sessionCallback = object : CameraCaptureSession.StateCallback() {
@@ -708,6 +821,13 @@ class Camera2Engine(
                 // Retry once without persistent surface if HAL rejects 3-stream / persistent surface config
                 if (isVideo && activePersistentVideoSurface != null) {
                     activePersistentVideoSurface = null
+                    closeSessionAndReaders()
+                    createCaptureSessionWithoutPersistentSurface(expectedGeneration)
+                    return
+                }
+                if (isVideo && useHardwareRawVideo) {
+                    isRawVideoSession = false
+                    callbacks.onError("RAW_SENSOR stream rejected by camera HAL — switching to All-I RAW fallback")
                     closeSessionAndReaders()
                     createCaptureSessionWithoutPersistentSurface(expectedGeneration)
                     return
@@ -790,8 +910,9 @@ class Camera2Engine(
                         setDynamicRangeProfile(dynamicProfile)
                     }
                 }
+                val executor = Executor { cmd -> handler.post(cmd) }
                 device.createCaptureSession(
-                    SessionConfiguration(SessionConfiguration.SESSION_REGULAR, listOf(cfg), { it.run() }, cb)
+                    SessionConfiguration(SessionConfiguration.SESSION_REGULAR, listOf(cfg), executor, cb)
                 )
             } else {
                 @Suppress("DEPRECATION")
@@ -806,6 +927,16 @@ class Camera2Engine(
         if (!info.supportsTenBitHdrVideo || info.supportedDynamicRangeProfiles.isEmpty()) return null
         val supported = info.supportedDynamicRangeProfiles
         return when (settingsState.videoFormat) {
+            VideoFormatOption.RAW_DNG_VIDEO -> {
+                // Genuine RAW_SENSOR uses Bayer linear output (no SDR/HDR dynamic profile); All-I fallback can use HLG10
+                if (info.supportsRawVideo) {
+                    null
+                } else if (supported.contains(DynamicRangeProfiles.HLG10)) {
+                    DynamicRangeProfiles.HLG10
+                } else {
+                    null
+                }
+            }
             VideoFormatOption.DOLBY_VISION_HDR -> {
                 listOf(
                     DynamicRangeProfiles.DOLBY_VISION_10B_HDR_OEM,
@@ -914,6 +1045,14 @@ class Camera2Engine(
         }
     }
 
+    private fun activeRepeatingCaptureCallback(): CameraCaptureSession.CaptureCallback? {
+        return when {
+            isRecordingVideo && isRawVideoSession -> rawVideoCaptureCallback
+            isRecordingVideo -> videoFrameTelemetryCallback
+            else -> null
+        }
+    }
+
     private fun updateRepeatingPreviewParams() {
         val session = captureSession ?: return
         val builder = previewBuilder ?: return
@@ -928,13 +1067,20 @@ class Camera2Engine(
                 val requests = session.createHighSpeedRequestList(builder.build())
                 session.setRepeatingBurst(requests, null, handler)
             } else {
-                session.setRepeatingRequest(builder.build(), null, handler)
+                session.setRepeatingRequest(builder.build(), activeRepeatingCaptureCallback(), handler)
             }
         } catch (_: Exception) {
         }
     }
 
     private fun resolveTargetVideoFpsRange(info: CameraDeviceInfo): Range<Int> {
+        if (isRawVideoSession) {
+            return VideoEncoderAdvisor.selectAeTargetFpsRange(
+                supportedRanges = info.supportedAeFpsRanges,
+                desiredFps = activeRawVideoTargetFps,
+                autoFps = false
+            )
+        }
         activeVideoEncoderConfig?.let { return it.fpsRange }
         val isSlowMoFallback = currentMode == CameraMode.MORE && currentSubMode == MoreSubMode.SLOW_MO
         val desiredFps = if (isSlowMoFallback) 60 else settingsState.videoFps.fps
@@ -961,10 +1107,10 @@ class Camera2Engine(
             }
         )
 
-        // HAL CONTROL_VIDEO_STABILIZATION_MODE_ON frequently caps sensors at 30fps.
+        // HAL CONTROL_VIDEO_STABILIZATION_MODE_ON frequently caps sensors at 30fps and is incompatible with RAW_SENSOR.
         // At 60fps: use API 33+ PREVIEW_STABILIZATION if reported, otherwise keep zero-latency Gyro EIS so 60fps never throttles!
         val effectiveTargetFps = activeVideoEncoderConfig?.targetFps ?: settingsState.videoFps.fps
-        val stabMode = if (isVideo && settingsState.eisEnabled) {
+        val stabMode = if (isVideo && !isRawVideoSession && settingsState.eisEnabled) {
             val previewStabMode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_PREVIEW_STABILIZATION
             } else {
@@ -983,22 +1129,28 @@ class Camera2Engine(
         }
         builder.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, stabMode)
 
-        builder.set(
-            CaptureRequest.EDGE_MODE,
-            if (!isVideo && settingsState.smartCapture) {
-                CaptureRequest.EDGE_MODE_HIGH_QUALITY
-            } else {
-                CaptureRequest.EDGE_MODE_FAST
-            }
-        )
-        builder.set(
-            CaptureRequest.NOISE_REDUCTION_MODE,
-            if (!isVideo && settingsState.smartCapture) {
-                CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY
-            } else {
-                CaptureRequest.NOISE_REDUCTION_MODE_FAST
-            }
-        )
+        if (isVideo && isRawVideoSession) {
+            // True unprocessed Bayer RAW: disable destructive ISP sharpening & spatial denoising
+            builder.set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_OFF)
+            builder.set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_OFF)
+        } else {
+            builder.set(
+                CaptureRequest.EDGE_MODE,
+                if (!isVideo && settingsState.smartCapture) {
+                    CaptureRequest.EDGE_MODE_HIGH_QUALITY
+                } else {
+                    CaptureRequest.EDGE_MODE_FAST
+                }
+            )
+            builder.set(
+                CaptureRequest.NOISE_REDUCTION_MODE,
+                if (!isVideo && settingsState.smartCapture) {
+                    CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY
+                } else {
+                    CaptureRequest.NOISE_REDUCTION_MODE_FAST
+                }
+            )
+        }
 
         val activeLog = effectiveLogProfile()
         if (activeLog != CameraLogProfile.NONE) {
@@ -1197,7 +1349,7 @@ class Camera2Engine(
             session.capture(builder.build(), null, handler)
             builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_IDLE)
             applyCommonRequestSettings(builder, info, isVideoCategory())
-            session.setRepeatingRequest(builder.build(), null, handler)
+            session.setRepeatingRequest(builder.build(), activeRepeatingCaptureCallback(), handler)
         } catch (_: Exception) {
         }
     }
@@ -1581,10 +1733,26 @@ class Camera2Engine(
     }
 
     fun toggleVideoRecording() {
-        if (isRecordingVideo) {
-            stopVideoRecordingInternal(discard = false)
+        val handler = backgroundHandler
+        if (handler != null) {
+            if (!recordingTransitionInFlight.compareAndSet(false, true)) return
+            handler.post {
+                try {
+                    if (isRecordingVideo) {
+                        stopVideoRecordingInternal(discard = false)
+                    } else {
+                        startVideoRecordingInternal()
+                    }
+                } finally {
+                    recordingTransitionInFlight.set(false)
+                }
+            }
         } else {
-            startVideoRecordingInternal()
+            if (isRecordingVideo) {
+                stopVideoRecordingInternal(discard = false)
+            } else {
+                startVideoRecordingInternal()
+            }
         }
     }
 
@@ -1597,6 +1765,17 @@ class Camera2Engine(
                 (it.width == desired.height && it.height == desired.width)
         }
         return exact ?: info.supportedVideoProfiles.firstOrNull()?.size ?: videoSizes.first()
+    }
+
+    private val rawVideoCaptureCallback = object : CameraCaptureSession.CaptureCallback() {
+        override fun onCaptureCompleted(
+            session: CameraCaptureSession,
+            request: CaptureRequest,
+            result: TotalCaptureResult
+        ) {
+            if (!isRecordingVideo || !isRawVideoSession) return
+            rawVideoRecorder.onCaptureResultAvailable(result)
+        }
     }
 
     private val videoFrameTelemetryCallback = object : CameraCaptureSession.CaptureCallback() {
@@ -1612,7 +1791,8 @@ class Camera2Engine(
                 startupLatencyMs = (SystemClock.elapsedRealtime() - recordPressRealtimeMs).coerceAtLeast(1L)
             }
             val sensorTs = result.get(TotalCaptureResult.SENSOR_TIMESTAMP) ?: SystemClock.elapsedRealtimeNanos()
-            val targetFps = activeVideoEncoderConfig?.targetFps ?: settingsState.videoFps.fps
+            val cfg = activeVideoEncoderConfig
+            val targetFps = cfg?.targetFps ?: settingsState.videoFps.fps
             val prevTs = lastSensorFrameNs
             if (prevTs > 0L) {
                 val deltaNs = sensorTs - prevTs
@@ -1648,9 +1828,15 @@ class Camera2Engine(
                         totalFrames = total,
                         droppedPercent = dropPct,
                         startupLatencyMs = startupLatencyMs,
-                        encoderName = activeVideoEncoderConfig?.codecName ?: "HW MediaCodec",
+                        encoderName = cfg?.codecName ?: "HW MediaCodec",
                         thermalStatusLabel = VideoEncoderAdvisor.currentThermalStatusLabel(context),
-                        isHardwareAccelerated = activeVideoEncoderConfig?.isHardwareAccelerated ?: true
+                        isHardwareAccelerated = cfg?.isHardwareAccelerated ?: true,
+                        activeWidth = cfg?.size?.width ?: settingsState.videoResolution.width,
+                        activeHeight = cfg?.size?.height ?: settingsState.videoResolution.height,
+                        activeResolutionLabel = cfg?.resolutionShortLabel ?: settingsState.videoResolution.shortLabel,
+                        activeFormatLabel = if (cfg?.isAllIntraRawFallback == true) "RAW All-I" else settingsState.videoFormat.shortLabel,
+                        isRawVideo = false,
+                        downgradeReason = cfg?.downgradeNote
                     )
                 )
             }
@@ -1668,11 +1854,130 @@ class Camera2Engine(
         }
     }
 
+    private fun startRawVideoRecordingInternal() {
+        val info = currentCameraInfo ?: return
+        val chars = currentCharacteristics ?: return
+        val session = captureSession ?: return
+        val builder = previewBuilder ?: return
+        val rReader = rawVideoReader ?: return
+        val handler = backgroundHandler ?: return
+        val rawSize = activeRawVideoSize ?: info.rawVideoSize ?: return
+        val targetFps = activeRawVideoTargetFps.coerceIn(5, 30)
+
+        rawVideoRecorder.start(
+            chars = chars,
+            size = rawSize,
+            effectiveTargetFps = targetFps,
+            orientationDegrees = computeJpegOrientation(info),
+            onProgress = { progress ->
+                val total = progress.framesWritten + progress.framesDropped
+                val dropPct = if (total > 0) (progress.framesDropped * 100f / total).coerceIn(0f, 100f) else 0f
+                callbacks.onVideoTelemetryUpdated(
+                    VideoCaptureTelemetry(
+                        requestedFps = progress.targetFps,
+                        measuredFps = progress.measuredFps,
+                        droppedFrames = progress.framesDropped,
+                        totalFrames = total,
+                        droppedPercent = dropPct,
+                        encoderName = "CinemaDNG 16-bit Bayer",
+                        thermalStatusLabel = VideoEncoderAdvisor.currentThermalStatusLabel(context),
+                        isHardwareAccelerated = true,
+                        activeWidth = progress.size.width,
+                        activeHeight = progress.size.height,
+                        activeResolutionLabel = "${progress.size.width}×${progress.size.height}",
+                        activeFormatLabel = "RAW DNG",
+                        isRawVideo = true,
+                        rawFramesWritten = progress.framesWritten
+                    )
+                )
+            }
+        )
+
+        try {
+            builder.addTarget(rReader.surface)
+            applyCommonRequestSettings(builder, info, isVideo = true)
+            isRecordingVideo = true
+            VideoRecordingStateGuard.setRecordingActive(true)
+            session.setRepeatingRequest(builder.build(), rawVideoCaptureCallback, handler)
+            callbacks.onRecordingStateChanged(true)
+        } catch (e: Exception) {
+            isRecordingVideo = false
+            VideoRecordingStateGuard.setRecordingActive(false)
+            runCatching { builder.removeTarget(rReader.surface) }
+            rawVideoRecorder.stopAndFinalize(discard = true)
+            callbacks.onError("RAW video start failed: ${e.message}")
+        }
+    }
+
+    private fun stopRawVideoRecordingInternal(discard: Boolean) {
+        val builder = previewBuilder
+        val session = captureSession
+        val rReader = rawVideoReader
+        val handler = backgroundHandler
+        isRecordingVideo = false
+        VideoRecordingStateGuard.setRecordingActive(false)
+        callbacks.onRecordingStateChanged(false)
+
+        if (builder != null && rReader != null && session != null && handler != null) {
+            runCatching {
+                builder.removeTarget(rReader.surface)
+                session.setRepeatingRequest(builder.build(), null, handler)
+            }
+        }
+
+        scope.launch(Dispatchers.IO) {
+            val summary = rawVideoRecorder.stopAndFinalize(discard = discard)
+            if (!discard) {
+                callbacks.onVideoTelemetryUpdated(
+                    VideoCaptureTelemetry(
+                        requestedFps = summary.targetFps,
+                        measuredFps = summary.measuredFps,
+                        droppedFrames = summary.framesDropped,
+                        totalFrames = summary.totalFrames,
+                        droppedPercent = summary.droppedPercent,
+                        startupLatencyMs = summary.startupLatencyMs,
+                        encoderName = "CinemaDNG 16-bit Bayer",
+                        thermalStatusLabel = VideoEncoderAdvisor.currentThermalStatusLabel(context),
+                        isHardwareAccelerated = true,
+                        activeWidth = summary.size.width,
+                        activeHeight = summary.size.height,
+                        activeResolutionLabel = "${summary.size.width}×${summary.size.height}",
+                        activeFormatLabel = "RAW DNG",
+                        isRawVideo = true,
+                        rawFramesWritten = summary.framesWritten
+                    )
+                )
+                val firstUri = summary.firstFrameUri
+                if (firstUri != null && summary.framesWritten > 0) {
+                    val fpsTxt = String.format(Locale.US, "%.1ffps", summary.measuredFps)
+                    val dropTxt = String.format(Locale.US, "%.1f%%", summary.droppedPercent)
+                    callbacks.onMediaSaved(
+                        CapturedMediaItem(
+                            uri = firstUri,
+                            fileName = "${summary.sequenceFolderName} (${summary.framesWritten} DNG)",
+                            kind = MediaKind.RAW_VIDEO,
+                            timestampMs = System.currentTimeMillis(),
+                            metadataSummary = "CinemaDNG RAW · ${summary.size.width}×${summary.size.height} · $fpsTxt · ${summary.framesWritten} frames · drop $dropTxt",
+                            isVideo = false
+                        )
+                    )
+                } else {
+                    callbacks.onError("RAW video captured 0 DNG frames")
+                }
+            }
+        }
+    }
+
     private fun startVideoRecordingInternal() {
         val device = cameraDevice ?: return
         val info = currentCameraInfo ?: return
         val pSurface = previewSurface ?: return
         val handler = backgroundHandler ?: return
+
+        if (isRawVideoSession && rawVideoReader != null) {
+            startRawVideoRecordingInternal()
+            return
+        }
 
         recordPressRealtimeMs = SystemClock.elapsedRealtime()
         firstRecordedFrameSeen = false
@@ -1688,8 +1993,10 @@ class Camera2Engine(
             try {
                 mediaRecorder?.start()
                 isRecordingVideo = true
+                VideoRecordingStateGuard.setRecordingActive(true)
                 callbacks.onRecordingStateChanged(true)
             } catch (e: Exception) {
+                VideoRecordingStateGuard.setRecordingActive(false)
                 callbacks.onError("Slow-mo recording failed: ${e.message}")
                 activeVideoTarget?.let { storage.discardVideoOutput(it) }
                 activeVideoTarget = null
@@ -1704,6 +2011,7 @@ class Camera2Engine(
             isSlowMoFallback -> "OPTIC600_SLOMO"
             isTimeLapse -> "OPTIC600_TL"
             isMultiVideo -> "OPTIC600_MULTI"
+            settingsState.videoFormat == VideoFormatOption.RAW_DNG_VIDEO -> "OPTIC600_RAW_ALLI"
             settingsState.videoFormat == VideoFormatOption.DOLBY_VISION_HDR -> "OPTIC600_DOLBY_HDR"
             settingsState.videoFormat == VideoFormatOption.LOG_CINE_10BIT -> "OPTIC600_LOG"
             settingsState.videoFormat == VideoFormatOption.AV1_HDR -> "OPTIC600_AV1"
@@ -1758,20 +2066,26 @@ class Camera2Engine(
                 enableAudio = includeAudio,
                 hasAudioPermission = hasAudioPerm,
                 noiseReductionAudio = settingsState.audioNoiseReduction,
-                isTimeLapseMode = isTimeLapse
+                isTimeLapseMode = isTimeLapse,
+                supportedAeFpsRanges = info.supportedAeFpsRanges,
+                autoFps = settingsState.autoFps && !isSlowMoFallback
             )
             if (started.isSuccess) {
                 try {
+                    val effectiveCfg = hwVideoRecorder.currentPreparedConfig() ?: cfg
+                    activeVideoEncoderConfig = effectiveCfg
                     usingHardwareCodecRecorder = true
                     existingBuilder.addTarget(persistentSurface)
                     applyCommonRequestSettings(existingBuilder, info, isVideo = true)
                     isRecordingVideo = true
+                    VideoRecordingStateGuard.setRecordingActive(true)
                     existingSession.setRepeatingRequest(existingBuilder.build(), videoFrameTelemetryCallback, handler)
                     callbacks.onRecordingStateChanged(true)
                     return
                 } catch (_: Exception) {
                     usingHardwareCodecRecorder = false
                     isRecordingVideo = false
+                    VideoRecordingStateGuard.setRecordingActive(false)
                     runCatching { existingBuilder.removeTarget(persistentSurface) }
                     hwVideoRecorder.stopRecordingAndCollectStats(cfg.targetFps, 0, 0, 0L)
                 }
@@ -1817,8 +2131,10 @@ class Camera2Engine(
                         session.setRepeatingRequest(builder.build(), videoFrameTelemetryCallback, handler)
                         recorder.start()
                         isRecordingVideo = true
+                        VideoRecordingStateGuard.setRecordingActive(true)
                         callbacks.onRecordingStateChanged(true)
                     } catch (e: Exception) {
+                        VideoRecordingStateGuard.setRecordingActive(false)
                         callbacks.onError("Video start error: ${e.message}")
                         stopVideoRecordingInternal(discard = true)
                     }
@@ -1861,6 +2177,11 @@ class Camera2Engine(
     }
 
     private fun stopVideoRecordingInternal(discard: Boolean) {
+        if (isRawVideoSession && rawVideoRecorder.isRecording()) {
+            stopRawVideoRecordingInternal(discard = discard)
+            return
+        }
+
         val target = activeVideoTarget
         val wasHwCodec = usingHardwareCodecRecorder
         val cfg = activeVideoEncoderConfig
@@ -1869,6 +2190,7 @@ class Camera2Engine(
         val info = currentCameraInfo
         isRecordingVideo = false
         usingHardwareCodecRecorder = false
+        VideoRecordingStateGuard.setRecordingActive(false)
         callbacks.onRecordingStateChanged(false)
 
         if (wasHwCodec) {
@@ -1895,36 +2217,46 @@ class Camera2Engine(
                 if (discard) {
                     storage.discardVideoOutput(target)
                 } else {
-                    val verifiedTrackFps = hwVideoRecorder.inspectFinalizedVideoMetadata(target.fileDescriptor)
-                    storage.finalizeVideoOutput(target)
-                    val displayFps = verifiedTrackFps ?: recStats.encodedOutputFps
-                    callbacks.onVideoTelemetryUpdated(
-                        VideoCaptureTelemetry(
-                            requestedFps = requestedFps,
-                            measuredFps = displayFps,
-                            droppedFrames = recStats.droppedFrames,
-                            totalFrames = recStats.encodedFrames + recStats.droppedFrames,
-                            droppedPercent = recStats.droppedPercent,
-                            startupLatencyMs = recStats.startupLatencyMs,
-                            avSyncDriftMs = recStats.avSyncDriftMs,
-                            encoderName = recStats.encoderName,
-                            thermalStatusLabel = VideoEncoderAdvisor.currentThermalStatusLabel(context),
-                            isHardwareAccelerated = recStats.isHardwareAccelerated
+                    // Finalize & verify MediaExtractor track FPS off the camera handler thread
+                    scope.launch(Dispatchers.IO) {
+                        val verifiedTrackFps = hwVideoRecorder.inspectFinalizedVideoMetadata(target.fileDescriptor)
+                        storage.finalizeVideoOutput(target)
+                        val displayFps = verifiedTrackFps ?: recStats.encodedOutputFps
+                        callbacks.onVideoTelemetryUpdated(
+                            VideoCaptureTelemetry(
+                                requestedFps = requestedFps,
+                                measuredFps = displayFps,
+                                droppedFrames = recStats.droppedFrames,
+                                totalFrames = recStats.encodedFrames + recStats.droppedFrames,
+                                droppedPercent = recStats.droppedPercent,
+                                startupLatencyMs = recStats.startupLatencyMs,
+                                avSyncDriftMs = recStats.avSyncDriftMs,
+                                encoderName = recStats.encoderName,
+                                thermalStatusLabel = VideoEncoderAdvisor.currentThermalStatusLabel(context),
+                                isHardwareAccelerated = recStats.isHardwareAccelerated,
+                                activeWidth = cfg?.size?.width ?: settingsState.videoResolution.width,
+                                activeHeight = cfg?.size?.height ?: settingsState.videoResolution.height,
+                                activeResolutionLabel = cfg?.resolutionShortLabel ?: settingsState.videoResolution.shortLabel,
+                                activeFormatLabel = if (cfg?.isAllIntraRawFallback == true) "RAW All-I" else settingsState.videoFormat.shortLabel,
+                                isRawVideo = false,
+                                downgradeReason = cfg?.downgradeNote
+                            )
                         )
-                    )
-                    emitSavedVideoItem(
-                        target = target,
-                        cfg = cfg,
-                        actualFps = displayFps,
-                        droppedPercent = recStats.droppedPercent,
-                        startupMs = recStats.startupLatencyMs
-                    )
+                        emitSavedVideoItem(
+                            target = target,
+                            cfg = cfg,
+                            actualFps = displayFps,
+                            droppedPercent = recStats.droppedPercent,
+                            startupMs = recStats.startupLatencyMs
+                        )
+                    }
                 }
             }
 
             // Re-warm next hardware encoder in background so next Record press is also instant
             if (!discard && cfg != null && handler != null && info != null) {
                 val isTimeLapse = currentMode == CameraMode.MORE && currentSubMode == MoreSubMode.TIME_LAPSE
+                val isSlowMoFallback = currentMode == CameraMode.MORE && currentSubMode == MoreSubMode.SLOW_MO
                 val hasAudioPerm = ContextCompat.checkSelfPermission(
                     context,
                     Manifest.permission.RECORD_AUDIO
@@ -1935,7 +2267,9 @@ class Camera2Engine(
                         enableAudio = !settingsState.muteAudioAndShutter && !isTimeLapse,
                         hasAudioPermission = hasAudioPerm,
                         noiseReductionAudio = settingsState.audioNoiseReduction,
-                        isTimeLapseMode = isTimeLapse
+                        isTimeLapseMode = isTimeLapse,
+                        supportedAeFpsRanges = info.supportedAeFpsRanges,
+                        autoFps = settingsState.autoFps && !isSlowMoFallback
                     )
                     if (rewarm.isFailure && cameraDevice != null && surfaceTexture != null) {
                         closeSessionAndReaders()
@@ -1963,15 +2297,18 @@ class Camera2Engine(
             if (discard) {
                 storage.discardVideoOutput(target)
             } else {
-                val verifiedFps = hwVideoRecorder.inspectFinalizedVideoMetadata(target.fileDescriptor)
-                storage.finalizeVideoOutput(target)
-                emitSavedVideoItem(
-                    target = target,
-                    cfg = cfg,
-                    actualFps = verifiedFps ?: cfg?.targetFps?.toFloat() ?: settingsState.videoFps.fps.toFloat(),
-                    droppedPercent = 0f,
-                    startupMs = startupLatencyMs
-                )
+                scope.launch(Dispatchers.IO) {
+                    val verifiedFps = hwVideoRecorder.inspectFinalizedVideoMetadata(target.fileDescriptor)
+                    storage.finalizeVideoOutput(target)
+                    val effectiveActualFps = verifiedFps ?: cfg?.targetFps?.toFloat() ?: settingsState.videoFps.fps.toFloat()
+                    emitSavedVideoItem(
+                        target = target,
+                        cfg = cfg,
+                        actualFps = effectiveActualFps,
+                        droppedPercent = 0f,
+                        startupMs = startupLatencyMs
+                    )
+                }
             }
         }
 
@@ -1993,6 +2330,7 @@ class Camera2Engine(
         val isMultiVideoMode = currentMode == CameraMode.MORE && currentSubMode == MoreSubMode.MULTI_VIDEO
         val kind = when {
             isSlowMoMode -> MediaKind.SLOW_MO
+            settingsState.videoFormat == VideoFormatOption.RAW_DNG_VIDEO -> MediaKind.RAW_VIDEO
             settingsState.videoFormat == VideoFormatOption.DOLBY_VISION_HDR -> MediaKind.DOLBY_HDR_VIDEO
             else -> MediaKind.VIDEO
         }
@@ -2001,18 +2339,17 @@ class Camera2Engine(
             isMultiVideoMode -> "MULTI-VIDEO · "
             else -> ""
         }
-        val resLabel = cfg?.let {
-            when {
-                it.size.width >= 3840 -> "4K"
-                it.size.width >= 1920 -> "1080P"
-                else -> "${it.size.height}P"
-            }
-        } ?: settingsState.videoResolution.shortLabel
-        val fpsFormatted = if (actualFps > 1f) String.format(Locale.US, "%.1ffps", actualFps) else "${settingsState.videoFps.fps}fps"
+        val resLabel = cfg?.resolutionShortLabel ?: settingsState.videoResolution.shortLabel
+        val formatLabel = if (cfg?.isAllIntraRawFallback == true) "RAW All-I" else settingsState.videoFormat.shortLabel
+        val fpsFormatted = if (actualFps > 1f) {
+            String.format(Locale.US, "%.1ffps", actualFps)
+        } else {
+            "${cfg?.targetFps ?: settingsState.videoFps.fps}fps"
+        }
         val meta = if (isSlowMoSession) {
             activeHighSpeedProfile?.label ?: "Slow-Mo"
         } else {
-            "${modeTag}$resLabel · $fpsFormatted · ${settingsState.videoFormat.shortLabel} · drop ${String.format(Locale.US, "%.1f%%", droppedPercent)} · start ${startupMs}ms"
+            "${modeTag}$resLabel · $fpsFormatted · $formatLabel · drop ${String.format(Locale.US, "%.1f%%", droppedPercent)} · start ${startupMs}ms"
         }
         callbacks.onMediaSaved(
             CapturedMediaItem(
@@ -2400,12 +2737,43 @@ class Camera2Engine(
         }
     }
 
+    private fun chooseSynchronizedVideoPreviewSize(
+        info: CameraDeviceInfo,
+        targetVideoSize: Size,
+        targetFps: Int
+    ): Size {
+        val candidates = info.supportedPreviewSizes
+        if (candidates.isEmpty()) return Size(minOf(targetVideoSize.width, 1920), minOf(targetVideoSize.height, 1080))
+        val targetAspect = targetVideoSize.width.toFloat() / targetVideoSize.height.coerceAtLeast(1).toFloat()
+        val maxPreviewW = minOf(targetVideoSize.width, 1920)
+        val maxPreviewH = minOf(targetVideoSize.height, 1440)
+
+        // Prefer preview streams that match video aspect ratio, stay <= video size & <= 1080p, AND sustain targetFps
+        val fpsCapable = candidates.filter { sz ->
+            val maxFps = info.supportedPreviewMaxFpsBySize["${sz.width}x${sz.height}"] ?: 60
+            sz.width <= maxPreviewW && sz.height <= maxPreviewH && maxFps >= targetFps
+        }
+        val bounded = fpsCapable.ifEmpty {
+            candidates.filter { it.width <= maxPreviewW && it.height <= maxPreviewH }
+        }.ifEmpty { candidates }
+
+        return bounded.minByOrNull { sz ->
+            val ratio = sz.width.toFloat() / sz.height.coerceAtLeast(1).toFloat()
+            // Keep preview at crisp 1080p/720p (<= 1920px) so GPU compositor never drops 60fps frames
+            val idealW = if (targetFps >= 60) minOf(maxPreviewW, 1920) else minOf(maxPreviewW, 1440)
+            abs(ratio - targetAspect) * 2000f + abs(sz.width - idealW)
+        } ?: bounded.first()
+    }
+
     private fun chooseOptimalPreviewSize(info: CameraDeviceInfo, isVideo: Boolean): Size {
         val candidates = info.supportedPreviewSizes
         if (candidates.isEmpty()) return Size(1920, 1080)
-        // Lock preview buffer aspect ratio to the active capture output stream (4:3 photo / 16:9 video)
-        // so Camera2 HAL never snaps sensor FOV when recording starts or still capture fires.
-        val captureTarget = if (isVideo) resolveVideoOutputSize(info) else choosePhotoOutputSize(info)
+        if (isVideo) {
+            val targetVideo = activeVideoEncoderConfig?.size ?: resolveVideoOutputSize(info)
+            val targetFps = activeVideoEncoderConfig?.targetFps ?: settingsState.videoFps.fps
+            return chooseSynchronizedVideoPreviewSize(info, targetVideo, targetFps)
+        }
+        val captureTarget = choosePhotoOutputSize(info)
         val targetAspect = captureTarget.width.toFloat() / captureTarget.height.coerceAtLeast(1).toFloat()
         return candidates
             .filter { it.width <= 1920 && it.height <= 1440 }

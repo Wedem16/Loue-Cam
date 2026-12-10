@@ -84,8 +84,17 @@ enum class VideoFormatOption(
     val description: String,
     val usesHevc: Boolean,
     val isHdr10Bit: Boolean,
-    val isWebm: Boolean = false
+    val isWebm: Boolean = false,
+    val isRawVideo: Boolean = false
 ) {
+    RAW_DNG_VIDEO(
+        label = "RAW Video (Cinema DNG)",
+        shortLabel = "RAW",
+        description = "16-bit Bayer CinemaDNG RAW frame sequence (or 10-bit All-I Pro fallback if sensor lacks RAW)",
+        usesHevc = false,
+        isHdr10Bit = false,
+        isRawVideo = true
+    ),
     DOLBY_VISION_HDR(
         label = "Dolby Vision HDR",
         shortLabel = "Dolby HDR",
@@ -411,6 +420,9 @@ data class CameraDeviceInfo(
     val supportedVideoProfiles: List<VideoProfileConfig>,
     val supportedHighSpeedProfiles: List<HighSpeedProfileConfig>,
     val supportedVideoFpsBySize: Map<String, List<Int>> = emptyMap(),
+    val supportedPreviewMaxFpsBySize: Map<String, Int> = emptyMap(),
+    val rawVideoSize: Size? = null,
+    val maxRawVideoFps: Int = 0,
     val availableVideoStabilizationModes: List<Int> = emptyList(),
     val isoRange: Range<Int>?,
     val exposureTimeRangeNs: Range<Long>?,
@@ -421,16 +433,49 @@ data class CameraDeviceInfo(
     val exposureCompStep: Float,
     val referenceSpec: Honor600SensorSpec
 ) {
-    fun maxSupportedFpsForSize(width: Int, height: Int): Int {
+    fun supportedFpsForResolution(width: Int, height: Int): List<Int> {
         val exact = supportedVideoFpsBySize["${width}x${height}"]
             ?: supportedVideoFpsBySize["${height}x${width}"]
-        if (!exact.isNullOrEmpty()) return exact.max()
-        val matchingProfile = supportedVideoProfiles.filter {
+        if (!exact.isNullOrEmpty()) return exact.sorted()
+        val matchingProfiles = supportedVideoProfiles.filter {
             (it.size.width == width && it.size.height == height) ||
                 (it.size.width == height && it.size.height == width)
-        }.maxOfOrNull { it.targetFps }
-        return matchingProfile ?: 30
+        }.map { it.targetFps }.distinct().sorted()
+        if (matchingProfiles.isNotEmpty()) return matchingProfiles
+        // If resolution itself is present in supportedVideoSizes but not pre-mapped, check AE FPS caps conservatively (never assume 60fps)
+        val hasSize = supportsVideoResolution(width, height)
+        if (!hasSize) return emptyList()
+        val aeMax = supportedAeFpsRanges.maxOfOrNull { it.upper } ?: 30
+        return buildList {
+            if (aeMax >= 24) add(24)
+            if (aeMax >= 30) add(30)
+        }.ifEmpty { listOf(30) }
     }
+
+    fun supportsVideoResolution(width: Int, height: Int): Boolean {
+        if (supportedVideoFpsBySize.containsKey("${width}x${height}") ||
+            supportedVideoFpsBySize.containsKey("${height}x${width}")
+        ) {
+            return true
+        }
+        return supportedVideoSizes.any {
+            (it.width == width && it.height == height) ||
+                (it.width == height && it.height == width)
+        }
+    }
+
+    fun supportsVideoSpec(width: Int, height: Int, fps: Int): Boolean {
+        return supportedFpsForResolution(width, height).contains(fps)
+    }
+
+    fun maxSupportedFpsForSize(width: Int, height: Int): Int {
+        val supported = supportedFpsForResolution(width, height)
+        return supported.maxOrNull() ?: 30
+    }
+
+    val supportsRawVideo: Boolean
+        get() = supportsRawDng && (rawVideoSize != null || supportedRawSizes.isNotEmpty())
+
     val canUseFullResToggle: Boolean
         get() = fullResPhotoSize != null &&
             binnedPhotoSize != null &&
@@ -532,6 +577,7 @@ enum class MediaKind(val badge: String) {
     PANORAMA("PANORAMA"),
     VIDEO("VIDEO"),
     DOLBY_HDR_VIDEO("DOLBY HDR"),
+    RAW_VIDEO("RAW VIDEO"),
     SLOW_MO("SLOW-MO"),
     AI_EDIT("AI EDIT")
 }
@@ -546,8 +592,42 @@ data class VideoCaptureTelemetry(
     val avSyncDriftMs: Long = 0L,
     val encoderName: String = "",
     val thermalStatusLabel: String = "Nominal",
-    val isHardwareAccelerated: Boolean = true
-)
+    val isHardwareAccelerated: Boolean = true,
+    val activeWidth: Int = 0,
+    val activeHeight: Int = 0,
+    val activeResolutionLabel: String = "",
+    val activeFormatLabel: String = "",
+    val isRawVideo: Boolean = false,
+    val rawFramesWritten: Int = 0,
+    val downgradeReason: String? = null
+) {
+    /**
+     * Always reports the actual configured/measured FPS — never reports 60 FPS when
+     * the effective hardware/encoder stream is capped at 30 FPS or measuring ~30 FPS.
+     */
+    fun actualDisplayFps(isRecording: Boolean): Int {
+        val effectiveCap = requestedFps.coerceAtLeast(1)
+        if (isRecording && measuredFps >= 1f) {
+            // Never claim 60 when measured rate is clearly ~30fps or lower
+            val rounded = kotlin.math.round(measuredFps).toInt().coerceAtLeast(1)
+            return rounded.coerceAtMost(effectiveCap)
+        }
+        return effectiveCap
+    }
+
+    fun actualResolutionLabel(fallback: String): String {
+        if (activeResolutionLabel.isNotBlank()) return activeResolutionLabel
+        if (activeWidth > 0 && activeHeight > 0) {
+            return when {
+                activeWidth >= 3840 || activeHeight >= 3840 -> "4K"
+                activeWidth >= 1920 || activeHeight >= 1920 -> "1080P"
+                activeWidth >= 1280 || activeHeight >= 1280 -> "720P"
+                else -> "${minOf(activeWidth, activeHeight)}P"
+            }
+        }
+        return fallback
+    }
+}
 
 enum class EnhancementStatus(val label: String) {
     QUEUED("Queued"),

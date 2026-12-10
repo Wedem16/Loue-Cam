@@ -206,7 +206,7 @@ fun HonorTopBar(
                         }
                     }
 
-                    // e.g. "4K · 30" or "4K · 60" + Dolby HDR / LOG badge
+                    // Display ACTUAL hardware-resolved / measured resolution & FPS (never show 60 when recording at 30)
                     Row(
                         modifier = Modifier
                             .defaultMinSize(minHeight = 48.dp)
@@ -226,7 +226,15 @@ fun HonorTopBar(
                                 modifier = Modifier.testTag("top_log_badge")
                             )
                         }
-                        if (uiState.settings.videoFormat.isHdr10Bit) {
+                        if (uiState.settings.videoFormat.isRawVideo) {
+                            Text(
+                                text = if (uiState.liveVideoTelemetry.isRawVideo) "RAW DNG" else "RAW",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = TelemetryEmerald,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.testTag("top_raw_video_badge")
+                            )
+                        } else if (uiState.settings.videoFormat.isHdr10Bit) {
                             Text(
                                 text = uiState.settings.videoFormat.shortLabel.uppercase(),
                                 style = MaterialTheme.typography.labelSmall,
@@ -234,16 +242,33 @@ fun HonorTopBar(
                                 fontWeight = FontWeight.Bold
                             )
                         }
-                        val specLabel = if (uiState.activeMoreSubMode == MoreSubMode.SLOW_MO) {
-                            uiState.selectedHighSpeedProfile?.label ?: "${uiState.settings.videoResolution.shortLabel} · 60"
+                        val vt = uiState.liveVideoTelemetry
+                        val cam = uiState.activeCamera
+                        val hwSupportedMaxFps = cam?.maxSupportedFpsForSize(
+                            uiState.settings.videoResolution.width,
+                            uiState.settings.videoResolution.height
+                        ) ?: uiState.settings.videoFps.fps
+                        val effectiveFps = if (vt.activeWidth > 0) {
+                            vt.actualDisplayFps(uiState.isRecording)
                         } else {
-                            "${uiState.settings.videoResolution.shortLabel} · ${uiState.settings.videoFps.fps}"
+                            minOf(uiState.settings.videoFps.fps, hwSupportedMaxFps)
+                        }
+                        val effectiveResLabel = if (vt.activeWidth > 0) {
+                            if (vt.isRawVideo) "RAW" else vt.actualResolutionLabel(uiState.settings.videoResolution.shortLabel)
+                        } else {
+                            uiState.settings.videoResolution.shortLabel
+                        }
+                        val specLabel = if (uiState.activeMoreSubMode == MoreSubMode.SLOW_MO) {
+                            uiState.selectedHighSpeedProfile?.label ?: "$effectiveResLabel · $effectiveFps"
+                        } else {
+                            "$effectiveResLabel · $effectiveFps"
                         }
                         Text(
                             text = specLabel,
                             style = MaterialTheme.typography.titleMedium,
                             color = CrispOffWhite,
-                            fontSize = 15.sp
+                            fontSize = 15.sp,
+                            modifier = Modifier.testTag("top_video_spec_label")
                         )
                     }
                 } else if (uiState.activeMode == CameraMode.PRO) {
@@ -441,15 +466,33 @@ fun QuickControlsDrawerOverlay(
                             testTag = "qd_specifications",
                             onClick = onOpenVideoSpecs
                         ) {
+                            val vt = uiState.liveVideoTelemetry
+                            val cam = uiState.activeCamera
+                            val hwMaxFps = cam?.maxSupportedFpsForSize(
+                                uiState.settings.videoResolution.width,
+                                uiState.settings.videoResolution.height
+                            ) ?: uiState.settings.videoFps.fps
+                            val effRes = if (vt.activeWidth > 0 && !vt.isRawVideo) {
+                                vt.actualResolutionLabel(uiState.settings.videoResolution.shortLabel)
+                            } else if (vt.isRawVideo) {
+                                "RAW"
+                            } else {
+                                uiState.settings.videoResolution.shortLabel
+                            }
+                            val effFps = if (vt.activeWidth > 0) {
+                                vt.actualDisplayFps(uiState.isRecording)
+                            } else {
+                                minOf(uiState.settings.videoFps.fps, hwMaxFps)
+                            }
                             Column(horizontalAlignment = Alignment.CenterHorizontally) {
                                 Text(
-                                    text = uiState.settings.videoResolution.shortLabel,
+                                    text = effRes,
                                     style = MaterialTheme.typography.labelSmall,
                                     color = CrispOffWhite,
                                     fontWeight = FontWeight.Bold
                                 )
                                 Text(
-                                    text = "${uiState.settings.videoFps.fps}",
+                                    text = "${effFps}fps",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = StudioAmber,
                                     fontSize = 10.sp
@@ -760,18 +803,21 @@ fun VideoSpecificationsSheet(
                 color = CrispOffWhite
             )
 
-            // Resolution (4K, 1080p, 720p)
+            // Resolution (4K, 1080p, 720p) — reflects verified Camera2 StreamConfigurationMap capabilities
             Text("Resolution", style = MaterialTheme.typography.labelMedium, color = MutedSlate)
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 VideoResolutionOption.entries.forEach { res ->
+                    val isSupportedRes = activeCam == null || activeCam.supportsVideoResolution(res.width, res.height)
+                    val maxFpsForRes = activeCam?.maxSupportedFpsForSize(res.width, res.height) ?: 60
                     val selected = s.videoResolution == res
                     SpecChip(
                         title = res.shortLabel,
-                        subtitle = "${res.width}×${res.height}",
+                        subtitle = if (isSupportedRes) "up to ${maxFpsForRes}fps" else "Unsupported",
                         selected = selected,
+                        enabled = isSupportedRes,
                         testTag = "spec_res_${res.shortLabel}",
                         onClick = { onSelectResFps(res, s.videoFps) },
                         modifier = Modifier.weight(1f)
@@ -779,18 +825,53 @@ fun VideoSpecificationsSheet(
                 }
             }
 
-            // Frame Rate (60fps, 30fps, 24fps) — supports 4K@60fps!
-            Text("Frame Rate", style = MaterialTheme.typography.labelMedium, color = MutedSlate)
+            // Frame Rate — 60 FPS is ONLY available when hardware CameraCharacteristics + StreamConfigurationMap + Encoder verify support
+            val supportedFpsForSelectedRes = activeCam?.supportedFpsForResolution(
+                s.videoResolution.width,
+                s.videoResolution.height
+            ).orEmpty()
+            val is60SupportedHere = activeCam == null || supportedFpsForSelectedRes.contains(60)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("Frame Rate", style = MaterialTheme.typography.labelMedium, color = MutedSlate)
+                Text(
+                    text = when {
+                        s.videoFormat.isRawVideo && activeCam?.supportsRawVideo == true ->
+                            "RAW sensor max ${activeCam.maxRawVideoFps}fps"
+                        is60SupportedHere -> "${s.videoResolution.shortLabel} 60fps HW Ready"
+                        else -> "${s.videoResolution.shortLabel} max 30fps on this lens"
+                    },
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (is60SupportedHere) TelemetryEmerald else StudioAmber
+                )
+            }
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                VideoFpsOption.entries.forEach { fps ->
+                // Only show 60 FPS option when supported by the active camera hardware at the selected resolution
+                val visibleFpsOptions = VideoFpsOption.entries.filter { fps ->
+                    fps != VideoFpsOption.FPS_60 || is60SupportedHere
+                }
+                visibleFpsOptions.forEach { fps ->
+                    val isSupportedFps = activeCam == null ||
+                        supportedFpsForSelectedRes.isEmpty() ||
+                        supportedFpsForSelectedRes.contains(fps.fps)
                     val selected = s.videoFps == fps
+                    val sub = when {
+                        !isSupportedFps -> "Unsupported"
+                        fps == VideoFpsOption.FPS_60 -> "${s.videoResolution.shortLabel} 60fps"
+                        fps == VideoFpsOption.FPS_24 -> "Cinema"
+                        else -> "Standard"
+                    }
                     SpecChip(
                         title = "${fps.fps} FPS",
-                        subtitle = if (fps == VideoFpsOption.FPS_60 && s.videoResolution == VideoResolutionOption.UHD_4K) "4K 60fps" else "Smooth",
+                        subtitle = sub,
                         selected = selected,
+                        enabled = isSupportedFps,
                         testTag = "spec_fps_${fps.fps}",
                         onClick = { onSelectResFps(s.videoResolution, fps) },
                         modifier = Modifier.weight(1f)
@@ -798,17 +879,25 @@ fun VideoSpecificationsSheet(
                 }
             }
 
-            // Video Format (Dolby Vision HDR, HDR10+, HDR10, HLG10, LOG, AV1, VP9 WebM, HEVC, H.264)
+            // Video Format (RAW CinemaDNG, Dolby Vision HDR, HDR10+, HDR10, HLG10, LOG, AV1, VP9 WebM, HEVC, H.264)
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text("Video Format & HDR", style = MaterialTheme.typography.labelMedium, color = MutedSlate)
+                Text("Video Format & RAW / HDR", style = MaterialTheme.typography.labelMedium, color = MutedSlate)
+                val capBadge = buildString {
+                    if (activeCam?.supportsRawVideo == true) append("RAW DNG · ")
+                    append(if (activeCam?.supportsTenBitHdrVideo == true) "10-bit HDR" else "HEVC/MP4")
+                }
                 Text(
-                    text = if (activeCam?.supportsTenBitHdrVideo == true) "10-bit HW Ready" else "HEVC/MP4/WebM",
+                    text = capBadge,
                     style = MaterialTheme.typography.labelSmall,
-                    color = if (activeCam?.supportsTenBitHdrVideo == true) TelemetryEmerald else StudioAmber
+                    color = if (activeCam?.supportsRawVideo == true || activeCam?.supportsTenBitHdrVideo == true) {
+                        TelemetryEmerald
+                    } else {
+                        StudioAmber
+                    }
                 )
             }
             Row(
@@ -820,6 +909,8 @@ fun VideoSpecificationsSheet(
                 VideoFormatOption.entries.forEach { fmt ->
                     val selected = s.videoFormat == fmt
                     val sub = when {
+                        fmt.isRawVideo && activeCam?.supportsRawVideo == true -> "CinemaDNG"
+                        fmt.isRawVideo -> "All-I RAW"
                         fmt.isWebm -> "WebM VP9"
                         fmt == VideoFormatOption.AV1_HDR -> "AV1"
                         fmt.isHdr10Bit -> "10-bit HDR"
@@ -954,15 +1045,30 @@ private fun SpecChip(
     selected: Boolean,
     testTag: String,
     onClick: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true
 ) {
     Column(
         modifier = modifier
             .defaultMinSize(minWidth = 88.dp, minHeight = 52.dp)
             .clip(RoundedCornerShape(12.dp))
-            .background(if (selected) DeepAmberContainer else GraphiteSurface)
-            .border(1.dp, if (selected) StudioAmber else SlateBorder, RoundedCornerShape(12.dp))
-            .clickable(onClick = onClick)
+            .background(
+                when {
+                    !enabled -> GraphiteSurface.copy(alpha = 0.45f)
+                    selected -> DeepAmberContainer
+                    else -> GraphiteSurface
+                }
+            )
+            .border(
+                1.dp,
+                when {
+                    !enabled -> SlateBorder.copy(alpha = 0.4f)
+                    selected -> StudioAmber
+                    else -> SlateBorder
+                },
+                RoundedCornerShape(12.dp)
+            )
+            .clickable(enabled = enabled, onClick = onClick)
             .padding(horizontal = 12.dp, vertical = 8.dp)
             .testTag(testTag),
         horizontalAlignment = Alignment.CenterHorizontally,
@@ -971,12 +1077,16 @@ private fun SpecChip(
         Text(
             text = title,
             style = MaterialTheme.typography.labelLarge,
-            color = if (selected) StudioAmber else CrispOffWhite
+            color = when {
+                !enabled -> MutedSlate.copy(alpha = 0.6f)
+                selected -> StudioAmber
+                else -> CrispOffWhite
+            }
         )
         Text(
             text = subtitle,
             style = MaterialTheme.typography.labelSmall,
-            color = MutedSlate
+            color = if (enabled) MutedSlate else MutedSlate.copy(alpha = 0.55f)
         )
     }
 }
