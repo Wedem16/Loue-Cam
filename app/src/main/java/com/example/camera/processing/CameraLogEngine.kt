@@ -108,16 +108,77 @@ object CameraLogEngine {
     }
 
     /**
-     * Generates a 24-point monotonic TonemapCurve accepted by Camera2 HAL hardware
-     * (flattening highlights and lifting deep shadows cleanly at sensor readout).
+     * Maps Camera2 linear sensor radiance [0..1] directly to display/encoder tonemap code [0..1]
+     * WITHOUT applying srgbToLinear() first (Camera2 TONEMAP_CURVE inputs are already linear!).
+     * Prevents the 2-3 stop underexposure/dimness caused by double-gamma crushing while preserving
+     * wide highlight latitude and lifted shadow detail for RAW and Log video.
+     */
+    fun encodeLinearToCamera2Tonemap(linearX: Float, profile: CameraLogProfile): Float {
+        val x = linearX.coerceIn(0f, 1f)
+        return when (profile) {
+            CameraLogProfile.NONE -> {
+                // Standard sRGB / Rec.709 OETF (linear 0.18 -> ~0.461, 1.0 -> 1.0)
+                if (x <= 0.0031308f) {
+                    (12.92f * x).coerceIn(0f, 1f)
+                } else {
+                    (1.055f * x.pow(1f / 2.4f) - 0.055f).coerceIn(0f, 1f)
+                }
+            }
+            CameraLogProfile.HLG_LOG -> {
+                // ITU-R BT.2100 HLG OETF on linear light (linear 0.18 -> ~0.67, 1.0 -> 1.0)
+                val a = 0.17883277f
+                val b = 0.28466892f
+                val c = 0.55991073f
+                val code = if (x <= 1f / 12f) {
+                    sqrt(3f * x)
+                } else {
+                    a * ln(12f * x - b) + c
+                }
+                code.coerceIn(0f, 1f)
+            }
+            CameraLogProfile.APPLE_LOG -> {
+                // Wide-latitude log OETF normalized to [0.02..0.98] (linear 0.18 -> ~0.52)
+                val norm = ln(1f + 12f * x.pow(0.84f)) / ln(13f)
+                (0.02f + 0.96f * norm).coerceIn(0f, 1f)
+            }
+            CameraLogProfile.HONOR_MAGIC_LOG -> {
+                // HONOR Magic-Log balanced bright flat curve (linear 0.18 -> ~0.53)
+                val norm = ln(1f + 13f * x.pow(0.83f)) / ln(14f)
+                (0.025f + 0.955f * norm).coerceIn(0f, 1f)
+            }
+            CameraLogProfile.SONY_SLOG3 -> {
+                // S-Log3 style lifted shadows with full white ceiling (linear 0.18 -> ~0.54)
+                val norm = ln(1f + 15f * x.pow(0.82f)) / ln(16f)
+                (0.035f + 0.935f * norm).coerceIn(0f, 1f)
+            }
+            CameraLogProfile.ARRI_LOGC4 -> {
+                // Bright flat RAW/LogC4 curve: preserves shadow lift & highlight roll-off without dimness
+                // linear 0.02 -> ~0.18, linear 0.18 -> ~0.52, linear 1.0 -> 0.98
+                val norm = ln(1f + 11f * x.pow(0.84f)) / ln(12f)
+                (0.02f + 0.96f * norm).coerceIn(0f, 1f)
+            }
+            CameraLogProfile.CANON_CLOG2 -> {
+                // Canon C-Log2 flat wide-latitude curve (linear 0.18 -> ~0.53)
+                val norm = ln(1f + 14f * x.pow(0.83f)) / ln(15f)
+                (0.03f + 0.945f * norm).coerceIn(0f, 1f)
+            }
+        }
+    }
+
+    /**
+     * Generates a 32-point monotonic TonemapCurve accepted by Camera2 HAL hardware
+     * (using linear sensor input so shadows stay clean, midtones remain properly exposed,
+     * and highlights roll off smoothly without clipping).
      */
     fun buildCamera2TonemapCurve(profile: CameraLogProfile): TonemapCurve {
-        val samples = 24
+        val samples = 32
         val pts = FloatArray(samples * 2)
         var prevOut = 0f
         for (i in 0 until samples) {
-            val x = i.toFloat() / (samples - 1).toFloat()
-            val rawY = encodeLogChannel(x, profile)
+            val t = i.toFloat() / (samples - 1).toFloat()
+            // Slightly denser spacing in shadows [0..0.2] for smooth low-light gradation
+            val x = if (i == 0) 0f else if (i == samples - 1) 1f else (0.45f * t + 0.55f * t * t)
+            val rawY = encodeLinearToCamera2Tonemap(x, profile)
             val y = maxOf(prevOut, rawY).coerceIn(0f, 1f)
             prevOut = y
             pts[i * 2] = x

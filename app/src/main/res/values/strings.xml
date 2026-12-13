@@ -23,4 +23,9 @@
     <string name="ai_editor_title">AI Photo Studio</string>
     <string name="ai_editor_subtitle">Describe any edit you want applied to your photo</string>
     <string name="ai_editor_prompt_hint">e.g. Make the sky golden hour sunset, add cinematic bokeh...</string>
+    <string name="cd_exposure_toggle">Adjust camera exposure brightness</string>
+    <string name="cd_exposure_increase">Increase exposure brightness</string>
+    <string name="cd_exposure_decrease">Decrease exposure brightness</string>
+    <string name="cd_exposure_reset">Reset exposure to neutral 0.0 EV</string>
+    <string name="exposure_label_ev">EV</string>
 </resources>

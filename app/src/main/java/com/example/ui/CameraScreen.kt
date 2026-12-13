@@ -88,6 +88,7 @@ import com.example.camera.model.CameraLogProfile
 import com.example.camera.model.CameraMode
 import com.example.camera.model.CameraUiState
 import com.example.camera.model.MoreSubMode
+import com.example.camera.model.VideoFormatOption
 import com.example.camera.processing.CameraLogEngine
 import com.example.camera.processing.ImageProcessingPipeline
 import com.example.camera.viewmodel.CameraViewModel
@@ -106,6 +107,7 @@ import com.example.ui.components.QuickControlsDrawerOverlay
 import com.example.ui.components.QuickPreviewSheet
 import com.example.ui.components.SettingsScreen
 import com.example.ui.components.VideoSpecificationsSheet
+import com.example.ui.components.ViewfinderExposureControl
 import com.example.ui.components.ViewfinderOverlays
 import com.example.ui.components.ViewfinderZoomAndSideTools
 import com.example.ui.theme.CharcoalDeck
@@ -1024,6 +1026,38 @@ private fun CameraViewfinderArea(
                 modifier = Modifier
                     .align(Alignment.CenterEnd)
                     .padding(end = 18.dp)
+            )
+        }
+
+        // Live Adjustable Exposure (EV) slider on viewfinder (works in RAW Video, Video, Photo, Night, Portrait & during recording)
+        val isManualAeLocked = uiState.activeMode == CameraMode.PRO &&
+            (!uiState.proControls.isAutoIso || !uiState.proControls.isAutoShutter)
+        if (!isMoreGrid && !uiState.showQuickControlsDrawer && !isManualAeLocked) {
+            val evRange = uiState.activeCamera?.exposureCompRange
+            val evMin = evRange?.lower ?: -12
+            val evMax = evRange?.upper ?: 12
+            val evStep = uiState.activeCamera?.exposureCompStep ?: (1f / 3f)
+            val isRawOrLogVideo = isVideo && (
+                uiState.settings.videoFormat == VideoFormatOption.RAW_DNG_VIDEO ||
+                    uiState.activeLogProfile != CameraLogProfile.NONE
+                )
+            ViewfinderExposureControl(
+                exposureCompSteps = uiState.proControls.exposureCompSteps,
+                minStep = evMin,
+                maxStep = evMax,
+                stepSize = evStep,
+                highlightForRaw = isRawOrLogVideo,
+                onExposureChange = viewModel::setExposureCompSteps,
+                onResetExposure = viewModel::resetExposureComp,
+                modifier = if (uiState.settings.floatingShutterEnabled) {
+                    Modifier
+                        .align(Alignment.CenterStart)
+                        .padding(start = 12.dp)
+                } else {
+                    Modifier
+                        .align(Alignment.CenterEnd)
+                        .padding(end = 12.dp)
+                }
             )
         }
 

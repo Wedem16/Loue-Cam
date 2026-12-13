@@ -1095,8 +1095,11 @@ class Camera2Engine(
         }
 
         val activeLog = effectiveLogProfile()
+        val isTenBitHlgSession = activeVideoEncoderConfig?.useTenBitProfile == true
         val effectiveRawFlatLog = if (isVideo && isRawVideoSession && activeLog == CameraLogProfile.NONE) {
-            CameraLogProfile.ARRI_LOGC4
+            // When native 10-bit HLG10 dynamic range is active, let the ISP HLG10 pipeline preserve
+            // full bright dynamic range without double-tonemapping; on 8-bit SDR use our bright linear flat curve.
+            if (isTenBitHlgSession) CameraLogProfile.NONE else CameraLogProfile.ARRI_LOGC4
         } else {
             activeLog
         }

@@ -591,4 +591,32 @@ class ExampleUnitTest {
     com.example.camera.engine.VideoRecordingStateGuard.setRecordingActive(false)
     assertFalse(com.example.camera.engine.VideoRecordingStateGuard.isRecordingActive())
   }
+
+  @Test
+  fun `linear camera2 tonemap curve keeps raw and log video bright without double gamma crushing`() {
+    for (profile in com.example.camera.model.CameraLogProfile.entries) {
+      val black = com.example.camera.processing.CameraLogEngine.encodeLinearToCamera2Tonemap(0f, profile)
+      val shadow = com.example.camera.processing.CameraLogEngine.encodeLinearToCamera2Tonemap(0.02f, profile)
+      val midGray = com.example.camera.processing.CameraLogEngine.encodeLinearToCamera2Tonemap(0.18f, profile)
+      val white = com.example.camera.processing.CameraLogEngine.encodeLinearToCamera2Tonemap(1f, profile)
+
+      assertTrue("$profile must be monotonic (black=$black shadow=$shadow mid=$midGray white=$white)", black <= shadow && shadow < midGray && midGray < white)
+      assertTrue("$profile 18% linear gray must stay properly bright >= 0.45 (got $midGray)", midGray >= 0.45f)
+      assertTrue("$profile peak white must reach >= 0.95 (got $white)", white >= 0.95f)
+    }
+  }
+
+  @Test
+  fun `viewfinder exposure helpers format ev and map vertical drag accurately`() {
+    assertEquals("0.0", com.example.ui.components.formatExposureEv(0, 1f / 3f))
+    assertEquals("+1.3", com.example.ui.components.formatExposureEv(4, 1f / 3f))
+    assertEquals("-1.0", com.example.ui.components.formatExposureEv(-3, 1f / 3f))
+    assertEquals(2, com.example.ui.components.exposureNudgeSteps(1f / 6f))
+    assertEquals(1, com.example.ui.components.exposureNudgeSteps(1f / 3f))
+
+    // Top of vertical slider = max EV (brightest), bottom = min EV (darkest), middle = 0
+    assertEquals(12, com.example.ui.components.verticalFractionToExposureStep(0f, -12, 12))
+    assertEquals(0, com.example.ui.components.verticalFractionToExposureStep(0.5f, -12, 12))
+    assertEquals(-12, com.example.ui.components.verticalFractionToExposureStep(1f, -12, 12))
+  }
 }

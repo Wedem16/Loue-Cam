@@ -417,6 +417,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 filter = s.activeFilter,
                 flash = s.flashMode,
                 zoom = s.zoomRatio,
+                exposureCompSteps = s.proControls.exposureCompSteps,
                 settings = s.settings,
                 rotation = currentDisplayRotation,
                 onFallbackToCamera2 = {
@@ -773,6 +774,25 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         }
         persistSessionIfEnabled()
         syncLiveEngineControls()
+    }
+
+    fun setExposureCompSteps(steps: Int) {
+        val range = _uiState.value.activeCamera?.exposureCompRange
+        val clamped = if (range != null && range.upper > range.lower) {
+            steps.coerceIn(range.lower, range.upper)
+        } else {
+            steps.coerceIn(-12, 12)
+        }
+        if (_uiState.value.proControls.exposureCompSteps == clamped) return
+        _uiState.update { state ->
+            state.copy(proControls = state.proControls.copy(exposureCompSteps = clamped))
+        }
+        persistSessionIfEnabled()
+        syncLiveEngineControls()
+    }
+
+    fun resetExposureComp() {
+        setExposureCompSteps(0)
     }
 
     fun cycleFlashMode() {
@@ -1690,6 +1710,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 filter = s.activeFilter,
                 flash = s.flashMode,
                 zoom = s.zoomRatio,
+                exposureCompSteps = s.proControls.exposureCompSteps,
                 settings = s.settings,
                 rotation = currentDisplayRotation
             )

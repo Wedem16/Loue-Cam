@@ -93,6 +93,7 @@ class CameraXCaptureEngine(
     private var activeFilter: CameraFilter = CameraFilter.ORIGINAL
     private var flashMode: FlashMode = FlashMode.OFF
     private var zoomRatio: Float = 1.0f
+    private var exposureCompSteps: Int = 0
     private var settingsState: CameraSettingsState = CameraSettingsState()
     private var displayRotation: Int = Surface.ROTATION_0
 
@@ -133,6 +134,7 @@ class CameraXCaptureEngine(
         filter: CameraFilter,
         flash: FlashMode,
         zoom: Float,
+        exposureCompSteps: Int = 0,
         settings: CameraSettingsState,
         rotation: Int,
         onFallbackToCamera2: () -> Unit
@@ -144,6 +146,7 @@ class CameraXCaptureEngine(
         activeFilter = filter
         flashMode = flash
         zoomRatio = zoom
+        this.exposureCompSteps = exposureCompSteps
         settingsState = settings
         displayRotation = rotation
 
@@ -335,6 +338,7 @@ class CameraXCaptureEngine(
                 filter = activeFilter,
                 flash = flashMode,
                 zoom = zoomRatio,
+                exposureCompSteps = exposureCompSteps,
                 settings = settingsState,
                 rotation = displayRotation
             )
@@ -351,6 +355,7 @@ class CameraXCaptureEngine(
         filter: CameraFilter,
         flash: FlashMode,
         zoom: Float,
+        exposureCompSteps: Int = this.exposureCompSteps,
         settings: CameraSettingsState,
         rotation: Int
     ) {
@@ -358,6 +363,7 @@ class CameraXCaptureEngine(
         activeFilter = filter
         flashMode = flash
         zoomRatio = zoom
+        this.exposureCompSteps = exposureCompSteps
         settingsState = settings
         displayRotation = rotation
 
@@ -370,6 +376,13 @@ class CameraXCaptureEngine(
         val hwMax = zoomState?.maxZoomRatio ?: 8.0f
         cam.cameraControl.setZoomRatio(zoom.coerceIn(hwMin, hwMax))
         cam.cameraControl.enableTorch(flash == FlashMode.TORCH && cam.cameraInfo.hasFlashUnit())
+
+        val expState = cam.cameraInfo.exposureState
+        if (expState.isExposureCompensationSupported) {
+            val range = expState.exposureCompensationRange
+            val clamped = exposureCompSteps.coerceIn(range.lower, range.upper)
+            cam.cameraControl.setExposureCompensationIndex(clamped)
+        }
     }
 
     fun triggerTapToFocus(normX: Float, normY: Float) {
