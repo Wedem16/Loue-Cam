@@ -97,6 +97,8 @@ fun HardwareDiagnosticsSheet(
     onSelectCamera: (CameraDeviceInfo) -> Unit,
     onDismiss: () -> Unit
 ) {
+    val context = LocalContext.current
+
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         containerColor = SettingsCardSurface,
@@ -111,11 +113,38 @@ fun HardwareDiagnosticsSheet(
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             item {
-                Text(
-                    text = "Camera2 Runtime Capability Probe",
-                    style = MaterialTheme.typography.titleLarge,
-                    color = CrispOffWhite
-                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Camera2 Hardware Probe",
+                        style = MaterialTheme.typography.titleLarge,
+                        color = CrispOffWhite,
+                        modifier = Modifier.weight(1f)
+                    )
+                    OutlinedButton(
+                        onClick = {
+                            val report = buildHardwareDiagnosticsReport(uiState)
+                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                            cm?.setPrimaryClip(ClipData.newPlainText("Optic 600 Camera2 Report", report))
+                            Toast.makeText(context, "Hardware report copied", Toast.LENGTH_SHORT).show()
+                        },
+                        modifier = Modifier
+                            .defaultMinSize(minHeight = 44.dp)
+                            .testTag("diag_copy_report_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.ContentCopy,
+                            contentDescription = "Copy hardware report",
+                            tint = StudioAmber,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Copy", color = StudioAmber)
+                    }
+                }
                 Text(
                     text = stringResource(R.string.stabilization_disclaimer),
                     style = MaterialTheme.typography.labelMedium,
@@ -179,9 +208,37 @@ fun HardwareDiagnosticsSheet(
                         val binnedStr = cam.binnedPhotoSize?.let { "${it.width}×${it.height}" } ?: "N/A"
                         val fullStr = cam.fullResPhotoSize?.let { "${it.width}×${it.height}" } ?: "Not reported"
                         Text(
-                            text = "Probed Output: ${String.format(Locale.US, "%.1f", cam.reportedMegapixels)} MP | Default Binned: $binnedStr | Full-Res: $fullStr",
+                            text = "Probed Output: ${String.format(Locale.US, "%.1f", cam.reportedMegapixels)} MP | Default: $binnedStr | Full-Res: $fullStr",
                             style = MaterialTheme.typography.labelSmall,
                             color = CrispOffWhite
+                        )
+
+                        val fovStr = if (cam.horizontalViewAngleDeg != null && cam.verticalViewAngleDeg != null) {
+                            String.format(Locale.US, "%.1f° × %.1f°", cam.horizontalViewAngleDeg, cam.verticalViewAngleDeg)
+                        } else {
+                            "N/A"
+                        }
+                        val isoStr = cam.isoRange?.let { "${it.lower}–${it.upper}" } ?: "Auto"
+                        val expStr = cam.exposureTimeRangeNs?.let {
+                            "${it.lower / 1_000}µs–${it.upper / 1_000_000}ms"
+                        } ?: "Auto"
+                        val evStr = "${cam.exposureCompRange.lower}..+${cam.exposureCompRange.upper}"
+                        Text(
+                            text = "FOV: $fovStr · ISO: $isoStr · Shutter: $expStr · EV: $evStr",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = CrispOffWhite
+                        )
+
+                        Text(
+                            text = "Face Detect: ${if (cam.supportsFaceDetection) "Yes (max ${cam.maxFaceCount})" else "No"} · Tonemap: ${cam.tonemapMaxCurvePoints} pts · OIS: ${if (cam.hasOisHardwareReported) "Yes" else "No"} · Video Stab: ${if (cam.availableVideoStabilizationModes.any { it != 0 }) "Yes" else "No"}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = TelemetryEmerald
+                        )
+
+                        Text(
+                            text = "Modes — Scene: ${cam.availableSceneModes.size} · WB: ${cam.availableAwbModes.size} · AF: ${cam.availableAfModes.size} · AE/Flash: ${cam.availableAeModes.size}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MutedSlate
                         )
 
                         Text(
@@ -219,6 +276,23 @@ fun HardwareDiagnosticsSheet(
             }
         }
     }
+}
+
+private fun buildHardwareDiagnosticsReport(uiState: CameraUiState): String {
+    val sb = StringBuilder()
+    sb.appendLine("Optic 600 Camera2 Hardware Report")
+    sb.appendLine("Device: ${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL} (API ${android.os.Build.VERSION.SDK_INT})")
+    sb.appendLine("Total Cameras: ${uiState.probedCameras.size}")
+    uiState.probedCameras.forEach { cam ->
+        sb.appendLine("--- Camera ID ${cam.cameraId} (${cam.facing.label}, ${cam.hardwareLevel.label}) ---")
+        sb.appendLine("View Angle: ${cam.horizontalViewAngleDeg?.let { String.format(Locale.US, "%.2f", it) } ?: "N/A"} x ${cam.verticalViewAngleDeg?.let { String.format(Locale.US, "%.2f", it) } ?: "N/A"} deg")
+        sb.appendLine("ISO Range: ${cam.isoRange?.let { "${it.lower}..${it.upper}" } ?: "N/A"} | Exposure ns: ${cam.exposureTimeRangeNs?.let { "${it.lower}..${it.upper}" } ?: "N/A"}")
+        sb.appendLine("EV Range: ${cam.exposureCompRange.lower}..${cam.exposureCompRange.upper} | Tonemap Max Points: ${cam.tonemapMaxCurvePoints}")
+        sb.appendLine("Face Detection: ${cam.supportsFaceDetection} (max ${cam.maxFaceCount}) | RAW: ${cam.supportsRawDng} | OIS: ${cam.hasOisHardwareReported}")
+        sb.appendLine("Scene Modes: ${cam.availableSceneModes.size} | AWB Modes: ${cam.availableAwbModes.size} | AF Modes: ${cam.availableAfModes.size} | AE Modes: ${cam.availableAeModes.size}")
+        sb.appendLine("Video Sizes: ${cam.supportedVideoSizes.take(12).joinToString { "${it.width}x${it.height}" }}")
+    }
+    return sb.toString()
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -349,7 +423,16 @@ fun QuickPreviewSheet(
                 contentAlignment = Alignment.Center
             ) {
                 if (previewUri != null) {
-                    if (isVideoPreview) {
+                    if (pickedExternalUri == null && selectedItem?.isRawVideoSequence == true) {
+                        CinemaDngRawVideoPlayer(
+                            previewStreamPath = selectedItem!!.rawPreviewStreamPath!!,
+                            sequenceFolderName = selectedItem!!.rawSequenceFolderName ?: selectedItem!!.fileName,
+                            audioUri = selectedItem!!.rawAudioUri,
+                            fps = selectedItem!!.rawFps,
+                            totalDngFrames = selectedItem!!.rawFrameCount,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    } else if (isVideoPreview) {
                         InlineMedia3VideoPlayer(
                             uri = previewUri,
                             modifier = Modifier

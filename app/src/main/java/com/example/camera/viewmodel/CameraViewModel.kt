@@ -24,12 +24,15 @@ import com.example.camera.model.CameraDeviceInfo
 import com.example.camera.model.CameraFilter
 import com.example.camera.model.CameraLogProfile
 import com.example.camera.model.CameraMode
+import com.example.camera.model.CameraSceneMode
 import com.example.camera.model.CameraSettingsState
 import com.example.camera.model.CameraUiState
 import com.example.camera.model.CapturedMediaItem
+import com.example.camera.model.DetectedFaceBox
 import com.example.camera.model.EnhancementJobRecord
 import com.example.camera.model.EnhancementStatus
 import com.example.camera.model.FlashMode
+import com.example.camera.model.FocusModeOption
 import com.example.camera.model.FocusReticleState
 import com.example.camera.model.GridOverlayType
 import com.example.camera.model.HighSpeedProfileConfig
@@ -47,6 +50,7 @@ import com.example.camera.model.VideoCaptureTelemetry
 import com.example.camera.model.VideoFormatOption
 import com.example.camera.model.VideoFpsOption
 import com.example.camera.model.VideoResolutionOption
+import com.example.camera.model.WhiteBalancePreset
 import com.example.camera.probe.CameraCapabilityProber
 import com.example.camera.sensor.SensorTelemetryManager
 import com.example.camera.storage.MediaStoreRepository
@@ -78,6 +82,9 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
     private val _liveVideoTelemetryFlow = MutableStateFlow(VideoCaptureTelemetry())
     val liveVideoTelemetryFlow: StateFlow<VideoCaptureTelemetry> = _liveVideoTelemetryFlow.asStateFlow()
+
+    private val _detectedFacesFlow = MutableStateFlow<List<DetectedFaceBox>>(emptyList())
+    val detectedFacesFlow: StateFlow<List<DetectedFaceBox>> = _detectedFacesFlow.asStateFlow()
 
     private val _previewAspectRatio = MutableStateFlow(3f / 4f)
     val previewAspectRatio: StateFlow<Float> = _previewAspectRatio.asStateFlow()
@@ -188,6 +195,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 // Immediately cancel any background on-device photo AI job so video encoder gets full CPU/NPU headroom
                 autoEnhanceJob?.cancel()
                 autoEnhanceJob = null
+                _detectedFacesFlow.value = emptyList()
             }
             _recordingElapsedSecFlow.value = 0L
             _uiState.update {
@@ -222,6 +230,10 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             if (!_uiState.value.isRecording) {
                 _uiState.update { it.copy(liveVideoTelemetry = telemetry) }
             }
+        }
+
+        override fun onFacesDetected(faces: List<DetectedFaceBox>) {
+            _detectedFacesFlow.value = faces
         }
 
         override fun onError(message: String) {
@@ -396,6 +408,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         if (!owner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) return false
         if (state.isRecording) return false
         if (state.settings.photoFormat.needsRaw || state.useFullResolution) return false
+        if (state.flashMode == FlashMode.RED_EYE) return false
         return (state.activeMode == CameraMode.PHOTO || state.activeMode == CameraMode.PORTRAIT) &&
             state.activeMoreSubMode == MoreSubMode.NONE
     }
@@ -559,6 +572,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 proControls = seedProDefaults(camera, state.proControls)
             )
         }
+        _detectedFacesFlow.value = emptyList()
         persistSessionIfEnabled()
         openActiveCamera()
     }
@@ -802,10 +816,16 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             return
         }
         val order = FlashMode.entries
-        val next = order[(_uiState.value.flashMode.ordinal + 1) % order.size]
+        val prev = _uiState.value.flashMode
+        val next = order[(prev.ordinal + 1) % order.size]
         _uiState.update { it.copy(flashMode = next) }
         persistSessionIfEnabled()
-        syncLiveEngineControls()
+        postTransientStatus("Flash: ${next.label}")
+        if (prev == FlashMode.RED_EYE || next == FlashMode.RED_EYE) {
+            openActiveCamera()
+        } else {
+            syncLiveEngineControls()
+        }
     }
 
     fun updateZoomRatio(newZoom: Float) {
@@ -902,12 +922,16 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             .putBoolean("cloud_ai_consent_declined", next.cloudAiConsentDeclined)
             .putString("cloud_backend_base_url", next.backendBaseUrl)
             .apply()
+        if (!next.faceDetectionEnabled) {
+            _detectedFacesFlow.value = emptyList()
+        }
         val needsSession = prev.videoResolution != next.videoResolution ||
             prev.videoFps != next.videoFps ||
             prev.videoFormat != next.videoFormat ||
             prev.videoAspectRatio != next.videoAspectRatio ||
             prev.photoAspectRatio != next.photoAspectRatio ||
-            prev.photoFormat != next.photoFormat
+            prev.photoFormat != next.photoFormat ||
+            (useCameraXActive && prev.faceDetectionEnabled != next.faceDetectionEnabled)
         if (needsSession) {
             openActiveCamera()
         } else {
@@ -994,11 +1018,31 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun setVideoFormat(format: VideoFormatOption) {
-        val cam = _uiState.value.activeCamera
+        val state = _uiState.value
+        val cam = state.activeCamera
         when {
             format.isRawVideo -> {
-                val depthLabel = if (cam?.supportsTenBitHdrVideo == true) "10-bit Flat ISP" else "High-Bitrate Flat ISP"
-                postTransientStatus("RAW Video ($depthLabel · Playable MP4)")
+                if (cam?.supportsRawVideo == true) {
+                    val sz = cam.rawVideoSize
+                    val resTxt = if (sz != null) "${sz.width}×${sz.height}" else "Bayer RAW"
+                    postTransientStatus("16-bit CinemaDNG RAW ($resTxt @ ${cam.maxRawVideoFps}fps · .DNG + WAV)")
+                } else {
+                    val rawCapableRear = state.probedCameras.firstOrNull {
+                        it.facing == LensFacing.REAR && it.supportsRawVideo
+                    } ?: state.probedCameras.firstOrNull { it.supportsRawVideo }
+                    if (rawCapableRear != null) {
+                        _uiState.update {
+                            it.copy(
+                                activeCamera = rawCapableRear,
+                                zoomRatio = 1.0f,
+                                proControls = seedProDefaults(rawCapableRear, it.proControls)
+                            )
+                        }
+                        postTransientStatus("Switched to Camera ${rawCapableRear.cameraId} for 16-bit CinemaDNG .DNG RAW")
+                    } else {
+                        postTransientStatus("Camera hardware does not expose 16-bit RAW_SENSOR for CinemaDNG")
+                    }
+                }
             }
             format.isHdr10Bit && cam?.supportsTenBitHdrVideo == false -> {
                 postTransientStatus("${format.shortLabel} selected (10-bit HEVC fallback if hardware lacks 10-bit camera pipeline)")
@@ -1079,6 +1123,18 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         updateSettings { it.copy(levelEnabled = !it.levelEnabled) }
     }
 
+    fun toggleAutoLevel() {
+        val next = !_uiState.value.settings.autoLevelEnabled
+        updateSettings { it.copy(autoLevelEnabled = next) }
+        postTransientStatus(if (next) "Auto-Level Horizon Straightening ON" else "Auto-Level OFF")
+    }
+
+    fun toggleFaceDetection() {
+        val next = !_uiState.value.settings.faceDetectionEnabled
+        updateSettings { it.copy(faceDetectionEnabled = next) }
+        postTransientStatus(if (next) "Hardware Face Detection ON" else "Face Detection OFF")
+    }
+
     fun toggleHistogram() {
         _uiState.update { it.copy(showHistogram = !it.showHistogram) }
         persistSessionIfEnabled()
@@ -1114,10 +1170,15 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                     state.activeMoreSubMode == MoreSubMode.TIME_LAPSE ||
                     state.activeMoreSubMode == MoreSubMode.MULTI_VIDEO))
         val captureAction = {
-            if (useCameraXActive && cameraXEngine.isActive() && !isVideoMode && state.longExposureRemainingSec == 0) {
-                cameraXEngine.captureStillPhoto()
+            val rollDeg = if (_uiState.value.settings.autoLevelEnabled) {
+                sensorTelemetry.telemetry.value.rollDeg
             } else {
-                engine.captureStillOrMode()
+                0f
+            }
+            if (useCameraXActive && cameraXEngine.isActive() && !isVideoMode && state.longExposureRemainingSec == 0) {
+                cameraXEngine.captureStillPhoto(autoLevelRollDeg = rollDeg)
+            } else {
+                engine.captureStillOrMode(autoLevelRollDeg = rollDeg)
             }
         }
         if (isVideoMode || state.longExposureRemainingSec > 0) {
@@ -1147,8 +1208,9 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     fun onShutterLongPressBurst() {
         val state = _uiState.value
         if (state.activeMode == CameraMode.PHOTO) {
+            val rollDeg = if (state.settings.autoLevelEnabled) sensorTelemetry.telemetry.value.rollDeg else 0f
             if (useCameraXActive && cameraXEngine.isActive()) {
-                cameraXEngine.captureStillPhoto()
+                cameraXEngine.captureStillPhoto(autoLevelRollDeg = rollDeg)
             } else {
                 engine.captureBurstSequence(frameCount = 6)
             }
@@ -1789,6 +1851,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             iso = resolvedIso,
             shutterTimeNs = resolvedShutter,
             focusDistance = resolvedFocus,
+            whiteBalanceKelvin = existing.whiteBalanceKelvin.coerceIn(1000, 15000),
             exposureCompSteps = clampedEv
         )
     }
@@ -1820,7 +1883,10 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             .putBoolean("pro_auto_iso", pro.isAutoIso)
             .putBoolean("pro_auto_shutter", pro.isAutoShutter)
             .putBoolean("pro_auto_focus", pro.isAutoFocus)
+            .putString("pro_focus_mode", pro.focusMode.name)
             .putBoolean("pro_auto_wb", pro.isAutoWb)
+            .putString("pro_wb_preset", pro.wbPreset.name)
+            .putString("pro_scene_mode", pro.sceneMode.name)
             .putString("pro_format", pro.format.name)
             .putString("pro_log_profile", pro.logProfile.name)
             .apply()
@@ -1850,12 +1916,21 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             iso = prefs.getInt("pro_iso", 200),
             shutterTimeNs = prefs.getLong("pro_shutter_ns", 20_000_000L).coerceIn(50_000L, 30_000_000_000L),
             focusDistance = prefs.getFloat("pro_focus_dist", 0f),
-            whiteBalanceKelvin = prefs.getInt("pro_wb_kelvin", 5200).coerceIn(2500, 8500),
+            whiteBalanceKelvin = prefs.getInt("pro_wb_kelvin", 5200).coerceIn(1000, 15000),
             exposureCompSteps = prefs.getInt("pro_ev_steps", 0),
             isAutoIso = prefs.getBoolean("pro_auto_iso", true),
             isAutoShutter = prefs.getBoolean("pro_auto_shutter", true),
             isAutoFocus = prefs.getBoolean("pro_auto_focus", true),
+            focusMode = runCatching {
+                FocusModeOption.valueOf(prefs.getString("pro_focus_mode", FocusModeOption.CONTINUOUS_PICTURE.name)!!)
+            }.getOrDefault(FocusModeOption.CONTINUOUS_PICTURE),
             isAutoWb = prefs.getBoolean("pro_auto_wb", true),
+            wbPreset = runCatching {
+                WhiteBalancePreset.valueOf(prefs.getString("pro_wb_preset", WhiteBalancePreset.AUTO.name)!!)
+            }.getOrDefault(WhiteBalancePreset.AUTO),
+            sceneMode = runCatching {
+                CameraSceneMode.valueOf(prefs.getString("pro_scene_mode", CameraSceneMode.AUTO.name)!!)
+            }.getOrDefault(CameraSceneMode.AUTO),
             format = runCatching {
                 ProFormatOption.valueOf(prefs.getString("pro_format", ProFormatOption.JPG.name)!!)
             }.getOrDefault(ProFormatOption.JPG),
@@ -1925,6 +2000,8 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             .putString("quick_launch", s.quickLaunchAction)
             .putString("grid", s.gridOverlay.name)
             .putBoolean("level", s.levelEnabled)
+            .putBoolean("auto_level", s.autoLevelEnabled)
+            .putBoolean("face_detect", s.faceDetectionEnabled)
             .putBoolean("mute", s.muteAudioAndShutter)
             .putBoolean("mirror_front", s.mirrorFrontCamera)
             .putBoolean("floating_shutter", s.floatingShutterEnabled)
@@ -2008,6 +2085,8 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 GridOverlayType.valueOf(prefs.getString("grid", GridOverlayType.NONE.name)!!)
             }.getOrDefault(GridOverlayType.NONE),
             levelEnabled = prefs.getBoolean("level", true),
+            autoLevelEnabled = prefs.getBoolean("auto_level", false),
+            faceDetectionEnabled = prefs.getBoolean("face_detect", true),
             muteAudioAndShutter = prefs.getBoolean("mute", false),
             mirrorFrontCamera = prefs.getBoolean("mirror_front", true),
             floatingShutterEnabled = prefs.getBoolean("floating_shutter", false),

@@ -29,6 +29,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.CenterFocusWeak
 import androidx.compose.material.icons.outlined.EditNote
+import androidx.compose.material.icons.outlined.Face
 import androidx.compose.material.icons.outlined.FlashAuto
 import androidx.compose.material.icons.outlined.FlashOff
 import androidx.compose.material.icons.outlined.FlashOn
@@ -42,7 +43,9 @@ import androidx.compose.material.icons.outlined.Mic
 import androidx.compose.material.icons.outlined.MicOff
 import androidx.compose.material.icons.outlined.NightsStay
 import androidx.compose.material.icons.outlined.PhotoCamera
+import androidx.compose.material.icons.outlined.RemoveRedEye
 import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material.icons.outlined.Straighten
 import androidx.compose.material.icons.outlined.Timer
 import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -173,6 +176,7 @@ fun HonorTopBar(
                         FlashMode.OFF -> Icons.Outlined.FlashOff
                         FlashMode.AUTO -> Icons.Outlined.FlashAuto
                         FlashMode.ON -> Icons.Outlined.FlashOn
+                        FlashMode.RED_EYE -> Icons.Outlined.RemoveRedEye
                         FlashMode.TORCH -> Icons.Outlined.Highlight
                     }
                     TopIconButton(
@@ -358,6 +362,8 @@ fun QuickControlsDrawerOverlay(
     onToggleFilters: () -> Unit,
     onCycleGridlines: () -> Unit,
     onToggleLevel: () -> Unit,
+    onToggleAutoLevel: () -> Unit = {},
+    onToggleFaceDetection: () -> Unit = {},
     onToggleFullRes: () -> Unit,
     onCyclePhotoFormat: () -> Unit,
     onToggleAiEnhance: () -> Unit,
@@ -449,6 +455,7 @@ fun QuickControlsDrawerOverlay(
                             FlashMode.OFF -> Icons.Outlined.FlashOff
                             FlashMode.AUTO -> Icons.Outlined.FlashAuto
                             FlashMode.ON -> Icons.Outlined.FlashOn
+                            FlashMode.RED_EYE -> Icons.Outlined.RemoveRedEye
                             FlashMode.TORCH -> Icons.Outlined.Highlight
                         }
                         Icon(
@@ -617,15 +624,15 @@ fun QuickControlsDrawerOverlay(
                     }
 
                     QuickTile(
-                        label = "Settings",
-                        active = false,
-                        testTag = "qd_more_settings",
-                        onClick = onOpenSettings
+                        label = "Faces",
+                        active = uiState.settings.faceDetectionEnabled,
+                        testTag = "qd_face_detect",
+                        onClick = onToggleFaceDetection
                     ) {
                         Icon(
-                            imageVector = Icons.Outlined.Settings,
-                            contentDescription = null,
-                            tint = CrispOffWhite,
+                            imageVector = Icons.Outlined.Face,
+                            contentDescription = "Hardware Face Detection",
+                            tint = if (uiState.settings.faceDetectionEnabled) StudioAmber else CrispOffWhite,
                             modifier = Modifier.size(24.dp)
                         )
                     }
@@ -634,7 +641,7 @@ fun QuickControlsDrawerOverlay(
                 if (!isVideo) {
                     Spacer(modifier = Modifier.height(16.dp))
 
-                    // Row 3: Photo Format & Auto AI Enhance
+                    // Row 3: Photo Format, Auto AI Enhance, Night Sky AI, Auto-Level
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceEvenly
@@ -688,7 +695,19 @@ fun QuickControlsDrawerOverlay(
                             )
                         }
 
-                        Spacer(modifier = Modifier.width(74.dp))
+                        QuickTile(
+                            label = "Auto-Lvl",
+                            active = uiState.settings.autoLevelEnabled,
+                            testTag = "qd_auto_level",
+                            onClick = onToggleAutoLevel
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.Straighten,
+                                contentDescription = "Auto-Level Horizon Straightening",
+                                tint = if (uiState.settings.autoLevelEnabled) StudioAmber else CrispOffWhite,
+                                modifier = Modifier.size(24.dp)
+                            )
+                        }
                     }
                 }
 
@@ -801,10 +820,12 @@ fun VideoSpecificationsSheet(
                 color = CrispOffWhite
             )
 
-            // Resolution (4K, 1080p, 720p) — reflects verified Camera2 StreamConfigurationMap capabilities
+            // Resolution (4K, 4K 21:9, 2K QHD, 2K 21:9, 1080p, 720p) — reflects verified Camera2 StreamConfigurationMap capabilities
             Text("Resolution", style = MaterialTheme.typography.labelMedium, color = MutedSlate)
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 VideoResolutionOption.entries.forEach { res ->
@@ -817,8 +838,7 @@ fun VideoSpecificationsSheet(
                         selected = selected,
                         enabled = isSupportedRes,
                         testTag = "spec_res_${res.shortLabel}",
-                        onClick = { onSelectResFps(res, s.videoFps) },
-                        modifier = Modifier.weight(1f)
+                        onClick = { onSelectResFps(res, s.videoFps) }
                     )
                 }
             }
@@ -883,15 +903,15 @@ fun VideoSpecificationsSheet(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text("Video Format & RAW / HDR", style = MaterialTheme.typography.labelMedium, color = MutedSlate)
-                val capBadge = if (activeCam?.supportsTenBitHdrVideo == true) {
-                    "RAW 10-bit · HDR"
-                } else {
-                    "RAW Flat · MP4"
+                val capBadge = when {
+                    activeCam?.supportsRawVideo == true -> "16-bit CinemaDNG · ${activeCam.maxRawVideoFps}fps"
+                    activeCam?.supportsTenBitHdrVideo == true -> "10-bit HDR"
+                    else -> "8-bit Video"
                 }
                 Text(
                     text = capBadge,
                     style = MaterialTheme.typography.labelSmall,
-                    color = if (activeCam?.supportsTenBitHdrVideo == true) TelemetryEmerald else StudioAmber
+                    color = if (activeCam?.supportsRawVideo == true || activeCam?.supportsTenBitHdrVideo == true) TelemetryEmerald else StudioAmber
                 )
             }
             Row(
@@ -903,7 +923,7 @@ fun VideoSpecificationsSheet(
                 VideoFormatOption.entries.forEach { fmt ->
                     val selected = s.videoFormat == fmt
                     val sub = when {
-                        fmt.isRawVideo -> if (activeCam?.supportsTenBitHdrVideo == true) "10-bit RAW" else "Flat MP4"
+                        fmt.isRawVideo -> if (activeCam?.supportsRawVideo == true) "16-bit .DNG" else "Rear RAW"
                         fmt.isWebm -> "WebM VP9"
                         fmt == VideoFormatOption.AV1_HDR -> "AV1"
                         fmt.isHdr10Bit -> "10-bit HDR"

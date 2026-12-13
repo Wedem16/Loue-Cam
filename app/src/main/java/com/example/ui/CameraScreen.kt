@@ -797,7 +797,9 @@ private fun CameraViewfinderArea(
                         isHorizonLockActive = uiState.settings.horizonLockEnabled,
                         eisCropMarginPercent = uiState.settings.eisCropMarginPercent,
                         telemetryFlow = viewModel.telemetryFlow,
-                        focusReticle = uiState.focusReticle
+                        focusReticle = uiState.focusReticle,
+                        detectedFacesFlow = viewModel.detectedFacesFlow,
+                        showFaceBoxes = uiState.settings.faceDetectionEnabled && !uiState.isRecording
                     )
                 }
 
@@ -1003,6 +1005,8 @@ private fun CameraViewfinderArea(
             onToggleFilters = viewModel::toggleFilterStrip,
             onCycleGridlines = viewModel::cycleGridOverlay,
             onToggleLevel = viewModel::toggleLevelOverlay,
+            onToggleAutoLevel = viewModel::toggleAutoLevel,
+            onToggleFaceDetection = viewModel::toggleFaceDetection,
             onToggleFullRes = viewModel::toggleFullResolution,
             onCyclePhotoFormat = viewModel::cyclePhotoFormat,
             onToggleAiEnhance = viewModel::toggleAiEnhance,

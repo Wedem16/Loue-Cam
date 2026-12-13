@@ -41,9 +41,12 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.camera.model.CameraDeviceInfo
 import com.example.camera.model.CameraLogProfile
+import com.example.camera.model.CameraSceneMode
 import com.example.camera.model.CameraUiState
+import com.example.camera.model.FocusModeOption
 import com.example.camera.model.MeteringMode
 import com.example.camera.model.ProControlsState
+import com.example.camera.model.WhiteBalancePreset
 import com.example.ui.theme.CharcoalDeck
 import com.example.ui.theme.CrispOffWhite
 import com.example.ui.theme.DeepAmberContainer
@@ -153,7 +156,7 @@ fun ProModeOverlay(
             }
         }
 
-        // Bottom Pro Sliders + 7-Column M | ISO | S | EV | AF | WB | LOG bar
+        // Bottom Pro Sliders + 8-Column M | ISO | S | EV | AF | WB | SCN | LOG bar
         Column(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
@@ -161,7 +164,7 @@ fun ProModeOverlay(
                 .padding(bottom = 8.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            AnimatedVisibility(visible = uiState.selectedProParamIndex in 0..6) {
+            AnimatedVisibility(visible = uiState.selectedProParamIndex in 0..7) {
                 ProActiveSliderStrip(
                     selectedIndex = uiState.selectedProParamIndex,
                     cameraInfo = cam,
@@ -175,8 +178,9 @@ fun ProModeOverlay(
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(Color(0x55000000))
+                    .horizontalScroll(rememberScrollState())
                     .padding(horizontal = 6.dp, vertical = 6.dp),
-                horizontalArrangement = Arrangement.SpaceEvenly,
+                horizontalArrangement = Arrangement.spacedBy(2.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 ProParamCell(
@@ -186,16 +190,16 @@ fun ProModeOverlay(
                     manual = pro.meteringMode != MeteringMode.MATRIX,
                     testTag = "pro_cell_m",
                     onClick = { onSelectParam(0) },
-                    modifier = Modifier.weight(1f)
+                    modifier = Modifier.defaultMinSize(minWidth = 50.dp)
                 )
                 ProParamCell(
                     label = "ISO",
-                    value = if (pro.isAutoIso) "AUTO" else "${pro.iso}",
+                    value = if (pro.isAutoIso) "AUTO" else formatProIso(pro.iso),
                     selected = uiState.selectedProParamIndex == 1,
                     manual = !pro.isAutoIso,
                     testTag = "pro_cell_iso",
                     onClick = { onSelectParam(1) },
-                    modifier = Modifier.weight(1f)
+                    modifier = Modifier.defaultMinSize(minWidth = 52.dp)
                 )
                 ProParamCell(
                     label = "S",
@@ -204,7 +208,7 @@ fun ProModeOverlay(
                     manual = !pro.isAutoShutter,
                     testTag = "pro_cell_shutter",
                     onClick = { onSelectParam(2) },
-                    modifier = Modifier.weight(1f)
+                    modifier = Modifier.defaultMinSize(minWidth = 56.dp)
                 )
                 ProParamCell(
                     label = "EV•",
@@ -213,34 +217,52 @@ fun ProModeOverlay(
                     manual = pro.exposureCompSteps != 0,
                     testTag = "pro_cell_ev",
                     onClick = { onSelectParam(3) },
-                    modifier = Modifier.weight(1f)
+                    modifier = Modifier.defaultMinSize(minWidth = 50.dp)
                 )
+                val afLabel = if (!pro.isAutoFocus && pro.focusMode == FocusModeOption.CONTINUOUS_PICTURE) {
+                    "MF"
+                } else {
+                    pro.focusMode.shortLabel
+                }
                 ProParamCell(
                     label = "AF",
-                    value = if (pro.isAutoFocus) "AF-C" else "MF",
+                    value = afLabel,
                     selected = uiState.selectedProParamIndex == 4,
-                    manual = !pro.isAutoFocus,
+                    manual = pro.focusMode != FocusModeOption.CONTINUOUS_PICTURE || !pro.isAutoFocus,
                     testTag = "pro_cell_af",
                     onClick = { onSelectParam(4) },
-                    modifier = Modifier.weight(1f)
+                    modifier = Modifier.defaultMinSize(minWidth = 52.dp)
                 )
+                val wbLabel = when {
+                    pro.wbPreset == WhiteBalancePreset.MANUAL || !pro.isAutoWb -> "${pro.whiteBalanceKelvin}K"
+                    else -> pro.wbPreset.shortLabel
+                }
                 ProParamCell(
                     label = "WB",
-                    value = if (pro.isAutoWb) "AWB" else "${pro.whiteBalanceKelvin}K",
+                    value = wbLabel,
                     selected = uiState.selectedProParamIndex == 5,
-                    manual = !pro.isAutoWb,
+                    manual = pro.wbPreset != WhiteBalancePreset.AUTO || !pro.isAutoWb,
                     testTag = "pro_cell_wb",
                     onClick = { onSelectParam(5) },
-                    modifier = Modifier.weight(1f)
+                    modifier = Modifier.defaultMinSize(minWidth = 56.dp)
+                )
+                ProParamCell(
+                    label = "SCN",
+                    value = pro.sceneMode.shortLabel,
+                    selected = uiState.selectedProParamIndex == 6,
+                    manual = pro.sceneMode != CameraSceneMode.AUTO,
+                    testTag = "pro_cell_scene",
+                    onClick = { onSelectParam(6) },
+                    modifier = Modifier.defaultMinSize(minWidth = 54.dp)
                 )
                 ProParamCell(
                     label = "LOG",
                     value = if (pro.logProfile == CameraLogProfile.NONE) "709" else pro.logProfile.shortLabel,
-                    selected = uiState.selectedProParamIndex == 6,
+                    selected = uiState.selectedProParamIndex == 7,
                     manual = pro.logProfile != CameraLogProfile.NONE,
                     testTag = "pro_cell_log",
-                    onClick = { onSelectParam(6) },
-                    modifier = Modifier.weight(1f)
+                    onClick = { onSelectParam(7) },
+                    modifier = Modifier.defaultMinSize(minWidth = 52.dp)
                 )
             }
         }
@@ -354,30 +376,87 @@ private fun ProActiveSliderStrip(
                 }
             }
             1 -> {
-                val lower = cameraInfo?.isoRange?.lower ?: 50
-                val upper = (cameraInfo?.isoRange?.upper ?: 6400).coerceAtLeast(lower + 100)
-                val frac = ((proState.iso - lower).toFloat() / (upper - lower).toFloat()).coerceIn(0f, 1f)
-                Slider(
-                    value = frac,
-                    onValueChange = { f ->
-                        val nextIso = (lower + f * (upper - lower)).roundToInt()
-                        onUpdatePro { it.copy(iso = nextIso, isAutoIso = false) }
-                    },
-                    colors = SliderDefaults.colors(thumbColor = StudioAmber, activeTrackColor = StudioAmber),
-                    modifier = Modifier.weight(1f)
-                )
-                ProAutoResetChip(proState.isAutoIso) {
-                    onUpdatePro { it.copy(isAutoIso = !it.isAutoIso) }
+                // Logarithmic ISO slider for full hardware range (e.g., ISO 100 – 102400 on HONOR VKJ-NX9)
+                val lower = (cameraInfo?.isoRange?.lower ?: 100).coerceAtLeast(25)
+                val upper = (cameraInfo?.isoRange?.upper ?: 102400).coerceAtLeast(lower + 100)
+                val logMin = ln(lower.toDouble())
+                val logMax = ln(upper.toDouble())
+                val clampedIso = proState.iso.coerceIn(lower, upper)
+                val frac = ((ln(clampedIso.toDouble()) - logMin) / (logMax - logMin)).toFloat().coerceIn(0f, 1f)
+                val isoPresets = listOf(100, 200, 400, 800, 1600, 3200, 6400, 12800, 25600, 51200, 102400)
+                    .filter { it in lower..upper }
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        isoPresets.forEach { preset ->
+                            val isSelected = !proState.isAutoIso &&
+                                kotlin.math.abs(proState.iso - preset) <= (preset * 0.08).roundToInt().coerceAtLeast(20)
+                            Box(
+                                modifier = Modifier
+                                    .defaultMinSize(minWidth = 44.dp, minHeight = 32.dp)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(if (isSelected) DeepAmberContainer else GraphiteSurface)
+                                    .border(1.dp, if (isSelected) StudioAmber else SlateBorder, RoundedCornerShape(8.dp))
+                                    .clickable {
+                                        onUpdatePro { it.copy(iso = preset, isAutoIso = false) }
+                                    }
+                                    .padding(horizontal = 8.dp, vertical = 4.dp)
+                                    .testTag("pro_iso_preset_$preset"),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = formatProIso(preset),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (isSelected) StudioAmber else CrispOffWhite,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                        }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Slider(
+                            value = frac,
+                            onValueChange = { f ->
+                                val rawIso = exp(logMin + f * (logMax - logMin)).roundToInt()
+                                val snapped = when {
+                                    rawIso >= 10000 -> ((rawIso + 250) / 500) * 500
+                                    rawIso >= 1000 -> ((rawIso + 50) / 100) * 100
+                                    else -> ((rawIso + 12) / 25) * 25
+                                }.coerceIn(lower, upper)
+                                onUpdatePro { it.copy(iso = snapped, isAutoIso = false) }
+                            },
+                            colors = SliderDefaults.colors(thumbColor = StudioAmber, activeTrackColor = StudioAmber),
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("pro_iso_slider")
+                        )
+                        ProAutoResetChip(proState.isAutoIso) {
+                            onUpdatePro { it.copy(isAutoIso = !it.isAutoIso) }
+                        }
+                    }
                 }
             }
             2 -> {
-                val minNs = (cameraInfo?.exposureTimeRangeNs?.lower ?: 125_000L).coerceAtLeast(125_000L)
+                val minNs = (cameraInfo?.exposureTimeRangeNs?.lower ?: 100_000L).coerceAtLeast(10_000L)
                 val maxNs = 30_000_000_000L
                 val logMin = ln(minNs.toDouble())
                 val logMax = ln(maxNs.toDouble().coerceAtLeast(minNs + 1.0))
                 val frac = ((ln(proState.shutterTimeNs.coerceIn(minNs, maxNs).toDouble()) - logMin) / (logMax - logMin))
                     .toFloat().coerceIn(0f, 1f)
                 val shutterPresetsNs = listOf(
+                    100_000L to "1/10000",
+                    250_000L to "1/4000",
                     1_000_000L to "1/1000",
                     4_000_000L to "1/250",
                     16_666_667L to "1/60",
@@ -388,7 +467,7 @@ private fun ProActiveSliderStrip(
                     10_000_000_000L to "10s",
                     15_000_000_000L to "15s",
                     30_000_000_000L to "30s"
-                )
+                ).filter { (ns, _) -> ns >= minNs }
                 Column(
                     modifier = Modifier.weight(1f),
                     verticalArrangement = Arrangement.spacedBy(4.dp)
@@ -401,7 +480,7 @@ private fun ProActiveSliderStrip(
                     ) {
                         shutterPresetsNs.forEach { (presetNs, label) ->
                             val isSelected = !proState.isAutoShutter &&
-                                kotlin.math.abs(proState.shutterTimeNs - presetNs) <= (presetNs * 0.12).toLong().coerceAtLeast(200_000L)
+                                kotlin.math.abs(proState.shutterTimeNs - presetNs) <= (presetNs * 0.12).toLong().coerceAtLeast(25_000L)
                             Box(
                                 modifier = Modifier
                                     .defaultMinSize(minWidth = 44.dp, minHeight = 32.dp)
@@ -454,8 +533,8 @@ private fun ProActiveSliderStrip(
                 }
             }
             3 -> {
-                val lower = cameraInfo?.exposureCompRange?.lower ?: -6
-                val upper = cameraInfo?.exposureCompRange?.upper ?: 6
+                val lower = cameraInfo?.exposureCompRange?.lower ?: -24
+                val upper = cameraInfo?.exposureCompRange?.upper ?: 24
                 val span = (upper - lower).coerceAtLeast(1)
                 val frac = ((proState.exposureCompSteps - lower).toFloat() / span.toFloat()).coerceIn(0f, 1f)
                 Slider(
@@ -471,38 +550,231 @@ private fun ProActiveSliderStrip(
                 }
             }
             4 -> {
+                // All 8 Camera2 Focus Modes (AF-C, AF-V, AF-S, Macro, Infinity, Locked, EDOF, Manual) + MF diopter slider
+                val hwAf = cameraInfo?.availableAfModes.orEmpty()
+                val visibleFocusModes = FocusModeOption.entries.filter { mode ->
+                    when (mode) {
+                        FocusModeOption.MANUAL,
+                        FocusModeOption.INFINITY,
+                        FocusModeOption.LOCKED -> (cameraInfo?.minFocusDistance ?: 10f) > 0f
+                        else -> hwAf.isEmpty() || hwAf.contains(mode.camera2AfMode)
+                    }
+                }
                 val maxFocus = (cameraInfo?.minFocusDistance ?: 10f).coerceAtLeast(0.5f)
                 val frac = (proState.focusDistance / maxFocus).coerceIn(0f, 1f)
-                Slider(
-                    value = frac,
-                    onValueChange = { f ->
-                        onUpdatePro { it.copy(focusDistance = f * maxFocus, isAutoFocus = false) }
-                    },
-                    colors = SliderDefaults.colors(thumbColor = StudioAmber, activeTrackColor = StudioAmber),
-                    modifier = Modifier.weight(1f)
-                )
-                ProAutoResetChip(proState.isAutoFocus, "AF") {
-                    onUpdatePro { it.copy(isAutoFocus = !it.isAutoFocus) }
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        visibleFocusModes.forEach { mode ->
+                            val active = proState.focusMode == mode &&
+                                (mode != FocusModeOption.CONTINUOUS_PICTURE || proState.isAutoFocus)
+                            Box(
+                                modifier = Modifier
+                                    .defaultMinSize(minWidth = 48.dp, minHeight = 36.dp)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(if (active) DeepAmberContainer else GraphiteSurface)
+                                    .border(1.dp, if (active) StudioAmber else SlateBorder, RoundedCornerShape(8.dp))
+                                    .clickable {
+                                        onUpdatePro {
+                                            it.copy(
+                                                focusMode = mode,
+                                                isAutoFocus = mode != FocusModeOption.MANUAL &&
+                                                    mode != FocusModeOption.INFINITY &&
+                                                    mode != FocusModeOption.LOCKED,
+                                                focusDistance = if (mode == FocusModeOption.INFINITY) 0f else it.focusDistance
+                                            )
+                                        }
+                                    }
+                                    .padding(horizontal = 10.dp, vertical = 6.dp)
+                                    .testTag("pro_focus_mode_${mode.name}"),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = mode.shortLabel,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (active) StudioAmber else CrispOffWhite,
+                                    fontWeight = if (active) FontWeight.Bold else FontWeight.Medium
+                                )
+                            }
+                        }
+                    }
+                    if (proState.focusMode == FocusModeOption.MANUAL || !proState.isAutoFocus) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Text(
+                                text = "∞",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MutedSlate
+                            )
+                            Slider(
+                                value = frac,
+                                onValueChange = { f ->
+                                    onUpdatePro {
+                                        it.copy(
+                                            focusDistance = f * maxFocus,
+                                            focusMode = FocusModeOption.MANUAL,
+                                            isAutoFocus = false
+                                        )
+                                    }
+                                },
+                                colors = SliderDefaults.colors(thumbColor = StudioAmber, activeTrackColor = StudioAmber),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("pro_focus_slider")
+                            )
+                            Text(
+                                text = "Macro",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MutedSlate
+                            )
+                        }
+                    }
                 }
             }
             5 -> {
-                val minK = 2500f
-                val maxK = 8500f
+                // All 9 White Balance Presets + Full Manual Kelvin Slider (1000K – 15000K)
+                val hwAwb = cameraInfo?.availableAwbModes.orEmpty()
+                val visiblePresets = WhiteBalancePreset.entries.filter { preset ->
+                    preset == WhiteBalancePreset.AUTO ||
+                        preset == WhiteBalancePreset.MANUAL ||
+                        hwAwb.isEmpty() ||
+                        hwAwb.contains(preset.camera2AwbMode)
+                }
+                val minK = 1000f
+                val maxK = 15000f
                 val frac = ((proState.whiteBalanceKelvin - minK) / (maxK - minK)).coerceIn(0f, 1f)
-                Slider(
-                    value = frac,
-                    onValueChange = { f ->
-                        val k = ((minK + f * (maxK - minK)) / 100f).roundToInt() * 100
-                        onUpdatePro { it.copy(whiteBalanceKelvin = k, isAutoWb = false) }
-                    },
-                    colors = SliderDefaults.colors(thumbColor = StudioAmber, activeTrackColor = StudioAmber),
-                    modifier = Modifier.weight(1f)
-                )
-                ProAutoResetChip(proState.isAutoWb, "AWB") {
-                    onUpdatePro { it.copy(isAutoWb = !it.isAutoWb) }
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        visiblePresets.forEach { preset ->
+                            val active = proState.wbPreset == preset
+                            Box(
+                                modifier = Modifier
+                                    .defaultMinSize(minWidth = 48.dp, minHeight = 36.dp)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(if (active) DeepAmberContainer else GraphiteSurface)
+                                    .border(1.dp, if (active) StudioAmber else SlateBorder, RoundedCornerShape(8.dp))
+                                    .clickable {
+                                        onUpdatePro {
+                                            it.copy(
+                                                wbPreset = preset,
+                                                isAutoWb = preset != WhiteBalancePreset.MANUAL
+                                            )
+                                        }
+                                    }
+                                    .padding(horizontal = 10.dp, vertical = 6.dp)
+                                    .testTag("pro_wb_preset_${preset.name}"),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = preset.shortLabel,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (active) StudioAmber else CrispOffWhite,
+                                    fontWeight = if (active) FontWeight.Bold else FontWeight.Medium
+                                )
+                            }
+                        }
+                    }
+                    if (proState.wbPreset == WhiteBalancePreset.MANUAL || !proState.isAutoWb) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Text(
+                                text = "1000K",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MutedSlate
+                            )
+                            Slider(
+                                value = frac,
+                                onValueChange = { f ->
+                                    val k = (((minK + f * (maxK - minK)) / 100f).roundToInt() * 100)
+                                        .coerceIn(1000, 15000)
+                                    onUpdatePro {
+                                        it.copy(
+                                            whiteBalanceKelvin = k,
+                                            wbPreset = WhiteBalancePreset.MANUAL,
+                                            isAutoWb = false
+                                        )
+                                    }
+                                },
+                                colors = SliderDefaults.colors(thumbColor = StudioAmber, activeTrackColor = StudioAmber),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("pro_wb_kelvin_slider")
+                            )
+                            Text(
+                                text = "15000K",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MutedSlate
+                            )
+                        }
+                    }
                 }
             }
             6 -> {
+                // All 14 Camera2 Hardware Scene Modes
+                val hwScenes = cameraInfo?.availableSceneModes.orEmpty()
+                val visibleScenes = CameraSceneMode.entries.filter { sc ->
+                    sc == CameraSceneMode.AUTO || hwScenes.isEmpty() || hwScenes.contains(sc.camera2SceneMode)
+                }
+                Row(
+                    modifier = Modifier
+                        .weight(1f)
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    visibleScenes.forEach { scene ->
+                        val active = proState.sceneMode == scene
+                        Box(
+                            modifier = Modifier
+                                .defaultMinSize(minWidth = 56.dp, minHeight = 42.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(if (active) DeepAmberContainer else GraphiteSurface)
+                                .border(1.dp, if (active) StudioAmber else SlateBorder, RoundedCornerShape(10.dp))
+                                .clickable {
+                                    onUpdatePro {
+                                        it.copy(
+                                            sceneMode = scene,
+                                            isAutoIso = if (scene != CameraSceneMode.AUTO) true else it.isAutoIso,
+                                            isAutoShutter = if (scene != CameraSceneMode.AUTO) true else it.isAutoShutter
+                                        )
+                                    }
+                                }
+                                .padding(horizontal = 10.dp, vertical = 6.dp)
+                                .testTag("pro_scene_chip_${scene.name}"),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = scene.label,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = if (active) StudioAmber else CrispOffWhite,
+                                fontWeight = if (active) FontWeight.Bold else FontWeight.Medium
+                            )
+                        }
+                    }
+                }
+            }
+            7 -> {
                 Row(
                     modifier = Modifier
                         .weight(1f)
@@ -618,6 +890,11 @@ private fun formatProShutter(ns: Long): String {
             "1/$denom"
         }
     }
+}
+
+private fun formatProIso(iso: Int): String = when {
+    iso >= 10000 -> "${iso / 1000}K"
+    else -> "$iso"
 }
 
 private fun formatProEv(steps: Int, stepSize: Float): String {

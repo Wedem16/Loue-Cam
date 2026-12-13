@@ -16,8 +16,10 @@ import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CameraMetadata
 import android.hardware.camera2.CaptureFailure
 import android.hardware.camera2.CaptureRequest
+import android.hardware.camera2.CaptureResult
 import android.hardware.camera2.TotalCaptureResult
 import android.hardware.camera2.params.DynamicRangeProfiles
+import android.hardware.camera2.params.Face
 import android.hardware.camera2.params.MeteringRectangle
 import android.hardware.camera2.params.OutputConfiguration
 import android.hardware.camera2.params.SessionConfiguration
@@ -43,9 +45,12 @@ import com.example.camera.model.CameraDeviceInfo
 import com.example.camera.model.CameraFilter
 import com.example.camera.model.CameraLogProfile
 import com.example.camera.model.CameraMode
+import com.example.camera.model.CameraSceneMode
 import com.example.camera.model.CameraSettingsState
 import com.example.camera.model.CapturedMediaItem
+import com.example.camera.model.DetectedFaceBox
 import com.example.camera.model.FlashMode
+import com.example.camera.model.FocusModeOption
 import com.example.camera.model.HighSpeedProfileConfig
 import com.example.camera.model.LensFacing
 import com.example.camera.model.MediaKind
@@ -56,6 +61,7 @@ import com.example.camera.model.ProControlsState
 import com.example.camera.model.ProFormatOption
 import com.example.camera.model.VideoCaptureTelemetry
 import com.example.camera.model.VideoFormatOption
+import com.example.camera.model.WhiteBalancePreset
 import com.example.camera.ai.NightSkyDenoiseEngine
 import com.example.camera.processing.CameraLogEngine
 import com.example.camera.processing.ImageProcessingPipeline
@@ -89,7 +95,72 @@ interface CameraEngineCallbacks {
     fun onProcessingBanner(message: String?)
     fun onRecordingStateChanged(recording: Boolean)
     fun onVideoTelemetryUpdated(telemetry: VideoCaptureTelemetry) = Unit
+    fun onFacesDetected(faces: List<DetectedFaceBox>) = Unit
     fun onError(message: String)
+}
+
+internal fun mapCamera2FacesToNormalized(
+    faces: Array<Face>?,
+    activeArray: Rect?,
+    cropRegion: Rect?,
+    sensorOrientationDeg: Int,
+    displayRotation: Int,
+    isFrontCamera: Boolean
+): List<DetectedFaceBox> {
+    if (faces.isNullOrEmpty()) return emptyList()
+    val refRect = cropRegion?.takeIf { it.width() > 0 && it.height() > 0 }
+        ?: activeArray?.takeIf { it.width() > 0 && it.height() > 0 }
+        ?: return emptyList()
+    val displayDeg = when (displayRotation) {
+        Surface.ROTATION_90 -> 90
+        Surface.ROTATION_180 -> 180
+        Surface.ROTATION_270 -> 270
+        else -> 0
+    }
+    val cwDeg = if (isFrontCamera) {
+        (sensorOrientationDeg + displayDeg) % 360
+    } else {
+        (sensorOrientationDeg - displayDeg + 360) % 360
+    }
+    val refW = refRect.width().toFloat()
+    val refH = refRect.height().toFloat()
+
+    fun transformPoint(sx: Float, sy: Float): Pair<Float, Float> {
+        var (dx, dy) = when (cwDeg) {
+            90 -> (1f - sy) to sx
+            180 -> (1f - sx) to (1f - sy)
+            270 -> sy to (1f - sx)
+            else -> sx to sy
+        }
+        if (isFrontCamera) {
+            dx = 1f - dx
+        }
+        return dx.coerceIn(0f, 1f) to dy.coerceIn(0f, 1f)
+    }
+
+    return faces.mapNotNull { face ->
+        val b = face.bounds ?: return@mapNotNull null
+        val nx1 = ((b.left - refRect.left) / refW).coerceIn(0f, 1f)
+        val ny1 = ((b.top - refRect.top) / refH).coerceIn(0f, 1f)
+        val nx2 = ((b.right - refRect.left) / refW).coerceIn(0f, 1f)
+        val ny2 = ((b.bottom - refRect.top) / refH).coerceIn(0f, 1f)
+        if (nx2 <= nx1 || ny2 <= ny1) return@mapNotNull null
+        val (x1, y1) = transformPoint(nx1, ny1)
+        val (x2, y2) = transformPoint(nx2, ny2)
+        val l = minOf(x1, x2)
+        val r = maxOf(x1, x2)
+        val t = minOf(y1, y2)
+        val bt = maxOf(y1, y2)
+        if (r - l < 0.02f || bt - t < 0.02f) return@mapNotNull null
+        DetectedFaceBox(
+            id = face.id,
+            left = l,
+            top = t,
+            right = r,
+            bottom = bt,
+            score = face.score
+        )
+    }
 }
 
 class Camera2Engine(
@@ -102,7 +173,7 @@ class Camera2Engine(
     private val openCloseLock = Semaphore(1)
     private val actionSound = MediaActionSound()
     private val hwVideoRecorder = HardwareVideoRecorder()
-    private val rawVideoRecorder = RawVideoRecorder(storage)
+    private val rawVideoRecorder = RawVideoRecorder(context, storage)
     private val videoCodecExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
         Thread(r, "Optic600VideoLifecycle").apply {
             priority = Thread.NORM_PRIORITY
@@ -128,6 +199,8 @@ class Camera2Engine(
 
     private var backgroundThread: HandlerThread? = null
     private var backgroundHandler: Handler? = null
+    private var rawVideoThread: HandlerThread? = null
+    private var rawVideoHandler: Handler? = null
 
     @Volatile private var cameraDevice: CameraDevice? = null
     @Volatile private var captureSession: CameraCaptureSession? = null
@@ -196,15 +269,57 @@ class Camera2Engine(
     private var longExposureJob: Job? = null
 
     private var lastHistogramTimestampMs = 0L
+    @Volatile private var captureRollDegSnapshot: Float = 0f
+    @Volatile private var lastFacePushMs: Long = 0L
+    @Volatile private var hadDetectedFacesLastFrame: Boolean = false
+
+    private val previewFaceDetectCallback = object : CameraCaptureSession.CaptureCallback() {
+        override fun onCaptureCompleted(
+            session: CameraCaptureSession,
+            request: CaptureRequest,
+            result: TotalCaptureResult
+        ) {
+            if (isRecordingVideo || !settingsState.faceDetectionEnabled) return
+            val now = SystemClock.elapsedRealtime()
+            if (now - lastFacePushMs < 110L) return
+            lastFacePushMs = now
+            val info = currentCameraInfo ?: return
+            val activeArray = currentCharacteristics?.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
+            val cropRect = result.get(CaptureResult.SCALER_CROP_REGION)
+            val rawFaces = result.get(CaptureResult.STATISTICS_FACES)
+            val mapped = mapCamera2FacesToNormalized(
+                faces = rawFaces,
+                activeArray = activeArray,
+                cropRegion = cropRect,
+                sensorOrientationDeg = info.sensorOrientationDeg,
+                displayRotation = displayRotation,
+                isFrontCamera = info.facing == LensFacing.FRONT
+            )
+            if (mapped.isNotEmpty() || hadDetectedFacesLastFrame) {
+                hadDetectedFacesLastFrame = mapped.isNotEmpty()
+                callbacks.onFacesDetected(mapped)
+            }
+        }
+    }
 
     fun startBackgroundThread() {
-        if (backgroundThread != null) return
-        backgroundThread = HandlerThread(
-            "Optic600CameraThread",
-            Process.THREAD_PRIORITY_URGENT_DISPLAY
-        ).also {
-            it.start()
-            backgroundHandler = Handler(it.looper)
+        if (backgroundThread == null) {
+            backgroundThread = HandlerThread(
+                "Optic600CameraThread",
+                Process.THREAD_PRIORITY_URGENT_DISPLAY
+            ).also {
+                it.start()
+                backgroundHandler = Handler(it.looper)
+            }
+        }
+        if (rawVideoThread == null) {
+            rawVideoThread = HandlerThread(
+                "Optic600RawSensorThread",
+                Process.THREAD_PRIORITY_DEFAULT
+            ).also {
+                it.start()
+                rawVideoHandler = Handler(it.looper)
+            }
         }
     }
 
@@ -216,6 +331,14 @@ class Camera2Engine(
         } finally {
             backgroundThread = null
             backgroundHandler = null
+        }
+        rawVideoThread?.quitSafely()
+        try {
+            rawVideoThread?.join(500)
+        } catch (_: InterruptedException) {
+        } finally {
+            rawVideoThread = null
+            rawVideoHandler = null
         }
     }
 
@@ -594,14 +717,41 @@ class Camera2Engine(
         val isTimeLapse = currentMode == CameraMode.MORE && currentSubMode == MoreSubMode.TIME_LAPSE
         val isSlowMoFallback = currentMode == CameraMode.MORE && currentSubMode == MoreSubMode.SLOW_MO
         val isRawVideoMode = isVideo && settingsState.videoFormat.isRawVideo
+        val canRunTrueRawSensor = isRawVideoMode && info.supportsRawVideo && info.rawVideoSize != null
 
         // Step 1: Resolve VideoCapture config FIRST so Preview is 100% synchronized to exact size, aspect, & FPS!
         var dynamicProfile: Long? = null
         val synchronizedVideoSize: Size
         val synchronizedVideoFps: Int
 
-        if (isVideo) {
-            isRawVideoSession = isRawVideoMode
+        if (isVideo && canRunTrueRawSensor) {
+            val rawSz = info.rawVideoSize!!
+            val rawTargetFps = minOf(settingsState.videoFps.fps, info.maxRawVideoFps).coerceIn(5, 30)
+            isRawVideoSession = true
+            activeRawVideoSize = rawSz
+            activeRawVideoTargetFps = rawTargetFps
+            activePersistentVideoSurface = null
+            activeVideoEncoderConfig = null
+            dynamicProfile = null // Camera2 RAW_SENSOR requires STANDARD dynamic range profile
+            synchronizedVideoSize = rawSz
+            synchronizedVideoFps = rawTargetFps
+
+            callbacks.onVideoTelemetryUpdated(
+                VideoCaptureTelemetry(
+                    requestedFps = rawTargetFps,
+                    measuredFps = 0f,
+                    encoderName = "CinemaDNG 16-bit Bayer",
+                    thermalStatusLabel = VideoEncoderAdvisor.currentThermalStatusLabel(context),
+                    isHardwareAccelerated = true,
+                    activeWidth = rawSz.width,
+                    activeHeight = rawSz.height,
+                    activeResolutionLabel = "${rawSz.width}×${rawSz.height}",
+                    activeFormatLabel = "RAW .DNG",
+                    isRawVideo = true
+                )
+            )
+        } else if (isVideo) {
+            isRawVideoSession = false
             activeRawVideoSize = null
             dynamicProfile = resolveDynamicRangeProfile(info, isVideo = true)
             val resolvedCfg = VideoEncoderAdvisor.resolveVideoConfig(
@@ -639,12 +789,11 @@ class Camera2Engine(
             synchronizedVideoSize = effectiveCfg.size
             synchronizedVideoFps = effectiveCfg.targetFps
 
-            val activeFmtLabel = if (isRawVideoMode) {
-                if (effectiveCfg.useTenBitProfile) "RAW 10-bit" else "RAW PRO"
+            val downgradeMsg = if (isRawVideoMode) {
+                "This lens does not support 16-bit RAW_SENSOR — switch to Rear Main lens for CinemaDNG RAW"
             } else {
-                settingsState.videoFormat.shortLabel
+                effectiveCfg.downgradeNote
             }
-            val downgradeMsg = effectiveCfg.downgradeNote
             if (downgradeMsg != null) {
                 callbacks.onError(downgradeMsg)
             }
@@ -658,8 +807,8 @@ class Camera2Engine(
                     activeWidth = effectiveCfg.size.width,
                     activeHeight = effectiveCfg.size.height,
                     activeResolutionLabel = effectiveCfg.resolutionShortLabel,
-                    activeFormatLabel = activeFmtLabel,
-                    isRawVideo = isRawVideoMode,
+                    activeFormatLabel = settingsState.videoFormat.shortLabel,
+                    isRawVideo = false,
                     downgradeReason = downgradeMsg
                 )
             )
@@ -746,6 +895,22 @@ class Camera2Engine(
             }
             lumaReader = yuvReader
             outputs.add(yuvReader.surface)
+        } else if (isRawVideoSession && activeRawVideoSize != null) {
+            val rawSz = activeRawVideoSize!!
+            val rawCbHandler = rawVideoHandler ?: handler
+            val rReader = ImageReader.newInstance(
+                rawSz.width,
+                rawSz.height,
+                ImageFormat.RAW_SENSOR,
+                6
+            ).apply {
+                setOnImageAvailableListener({ reader ->
+                    val image = reader.acquireNextImage() ?: return@setOnImageAvailableListener
+                    rawVideoRecorder.onRawImageAvailable(image)
+                }, rawCbHandler)
+            }
+            rawVideoReader = rReader
+            outputs.add(rReader.surface)
         } else {
             activePersistentVideoSurface?.let { ps ->
                 if (ps.isValid) outputs.add(ps)
@@ -764,7 +929,7 @@ class Camera2Engine(
                 captureSession = session
                 try {
                     val req = previewBuilder?.build() ?: return
-                    session.setRepeatingRequest(req, null, handler)
+                    session.setRepeatingRequest(req, activeRepeatingCaptureCallback(), handler)
                 } catch (_: IllegalStateException) {
                 } catch (e: Exception) {
                     if (expectedGeneration == cameraGeneration) {
@@ -788,7 +953,11 @@ class Camera2Engine(
         }
 
         try {
-            val template = if (isVideo) CameraDevice.TEMPLATE_RECORD else CameraDevice.TEMPLATE_PREVIEW
+            val template = when {
+                isRawVideoSession -> CameraDevice.TEMPLATE_PREVIEW
+                isVideo -> CameraDevice.TEMPLATE_RECORD
+                else -> CameraDevice.TEMPLATE_PREVIEW
+            }
             val builder = device.createCaptureRequest(template).apply {
                 addTarget(pSurface)
                 lumaReader?.surface?.let { addTarget(it) }
@@ -853,7 +1022,7 @@ class Camera2Engine(
             val cb = object : CameraCaptureSession.StateCallback() {
                 override fun onConfigured(session: CameraCaptureSession) {
                     captureSession = session
-                    runCatching { session.setRepeatingRequest(builder.build(), null, handler) }
+                    runCatching { session.setRepeatingRequest(builder.build(), activeRepeatingCaptureCallback(), handler) }
                 }
                 override fun onConfigureFailed(session: CameraCaptureSession) {
                     callbacks.onError("Camera2 video session configuration failed")
@@ -999,7 +1168,13 @@ class Camera2Engine(
     }
 
     private fun activeRepeatingCaptureCallback(): CameraCaptureSession.CaptureCallback? {
-        return if (isRecordingVideo) videoFrameTelemetryCallback else null
+        return when {
+            isRecordingVideo && isRawVideoSession -> rawVideoCaptureCallback
+            isRecordingVideo -> videoFrameTelemetryCallback
+            settingsState.faceDetectionEnabled && currentCameraInfo?.supportsFaceDetection == true ->
+                previewFaceDetectCallback
+            else -> null
+        }
     }
 
     private fun updateRepeatingPreviewParams() {
@@ -1023,6 +1198,13 @@ class Camera2Engine(
     }
 
     private fun resolveTargetVideoFpsRange(info: CameraDeviceInfo): Range<Int> {
+        if (isRawVideoSession) {
+            return VideoEncoderAdvisor.selectAeTargetFpsRange(
+                supportedRanges = info.supportedAeFpsRanges,
+                desiredFps = activeRawVideoTargetFps.coerceIn(5, 30),
+                autoFps = settingsState.autoFps
+            )
+        }
         activeVideoEncoderConfig?.let { return it.fpsRange }
         val isSlowMoFallback = currentMode == CameraMode.MORE && currentSubMode == MoreSubMode.SLOW_MO
         val desiredFps = if (isSlowMoFallback) 60 else settingsState.videoFps.fps
@@ -1095,11 +1277,10 @@ class Camera2Engine(
         }
 
         val activeLog = effectiveLogProfile()
-        val isTenBitHlgSession = activeVideoEncoderConfig?.useTenBitProfile == true
+        // For true Camera2 RAW_SENSOR sessions, sensor output is always pure linear unprocessed Bayer RAW
+        // regardless of tonemap; keep viewfinder preview bright via TONEMAP_MODE_FAST unless an explicit Log curve is active.
         val effectiveRawFlatLog = if (isVideo && isRawVideoSession && activeLog == CameraLogProfile.NONE) {
-            // When native 10-bit HLG10 dynamic range is active, let the ISP HLG10 pipeline preserve
-            // full bright dynamic range without double-tonemapping; on 8-bit SDR use our bright linear flat curve.
-            if (isTenBitHlgSession) CameraLogProfile.NONE else CameraLogProfile.ARRI_LOGC4
+            CameraLogProfile.NONE
         } else {
             activeLog
         }
@@ -1109,7 +1290,7 @@ class Camera2Engine(
                 builder.set(CaptureRequest.TONEMAP_MODE, CaptureRequest.TONEMAP_MODE_CONTRAST_CURVE)
                 builder.set(
                     CaptureRequest.TONEMAP_CURVE,
-                    CameraLogEngine.buildCamera2TonemapCurve(effectiveRawFlatLog)
+                    CameraLogEngine.buildCamera2TonemapCurve(effectiveRawFlatLog, info.tonemapMaxCurvePoints)
                 )
             }
         } else {
@@ -1122,7 +1303,11 @@ class Camera2Engine(
         if (isVideo && !isSlowMoSession) {
             builder.set(
                 CaptureRequest.CONTROL_CAPTURE_INTENT,
-                CaptureRequest.CONTROL_CAPTURE_INTENT_VIDEO_RECORD
+                if (isRawVideoSession) {
+                    CaptureRequest.CONTROL_CAPTURE_INTENT_PREVIEW
+                } else {
+                    CaptureRequest.CONTROL_CAPTURE_INTENT_VIDEO_RECORD
+                }
             )
             builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, resolveTargetVideoFpsRange(info))
             builder.set(CaptureRequest.CONTROL_AWB_LOCK, settingsState.lockWhiteBalance)
@@ -1162,8 +1347,14 @@ class Camera2Engine(
             info.supportsManualSensor &&
             (!proState.isAutoIso || !proState.isAutoShutter)
 
+        val useSceneMode = currentMode == CameraMode.PRO &&
+            !useManualAe &&
+            proState.sceneMode != CameraSceneMode.AUTO &&
+            info.availableSceneModes.contains(proState.sceneMode.camera2SceneMode)
+
         if (useManualAe) {
             builder.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
+            builder.set(CaptureRequest.CONTROL_SCENE_MODE, CaptureRequest.CONTROL_SCENE_MODE_DISABLED)
             builder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
             val isoRange = info.isoRange
             val targetIso = if (isoRange != null) {
@@ -1180,11 +1371,25 @@ class Camera2Engine(
             builder.set(CaptureRequest.SENSOR_SENSITIVITY, targetIso)
             builder.set(CaptureRequest.SENSOR_EXPOSURE_TIME, targetExp)
         } else {
+            if (useSceneMode) {
+                builder.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_USE_SCENE_MODE)
+                builder.set(CaptureRequest.CONTROL_SCENE_MODE, proState.sceneMode.camera2SceneMode)
+            } else {
+                builder.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
+                builder.set(CaptureRequest.CONTROL_SCENE_MODE, CaptureRequest.CONTROL_SCENE_MODE_DISABLED)
+            }
             val aeMode = when {
                 !info.hasFlash || flashMode == FlashMode.OFF || flashMode == FlashMode.TORCH ->
                     CaptureRequest.CONTROL_AE_MODE_ON
                 flashMode == FlashMode.AUTO -> CaptureRequest.CONTROL_AE_MODE_ON_AUTO_FLASH
                 flashMode == FlashMode.ON -> CaptureRequest.CONTROL_AE_MODE_ON_ALWAYS_FLASH
+                flashMode == FlashMode.RED_EYE -> {
+                    if (info.availableAeModes.contains(CaptureRequest.CONTROL_AE_MODE_ON_AUTO_FLASH_REDEYE)) {
+                        CaptureRequest.CONTROL_AE_MODE_ON_AUTO_FLASH_REDEYE
+                    } else {
+                        CaptureRequest.CONTROL_AE_MODE_ON_AUTO_FLASH
+                    }
+                }
                 else -> CaptureRequest.CONTROL_AE_MODE_ON
             }
             builder.set(CaptureRequest.CONTROL_AE_MODE, aeMode)
@@ -1201,16 +1406,65 @@ class Camera2Engine(
             builder.set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_OFF)
         }
 
-        // Focus
+        // Focus (all 8 Camera2 focus modes)
         val isSuperMacro = currentMode == CameraMode.MORE && currentSubMode == MoreSubMode.SUPER_MACRO
-        if (currentMode == CameraMode.PRO && !proState.isAutoFocus && info.minFocusDistance > 0f) {
-            builder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
-            builder.set(
-                CaptureRequest.LENS_FOCUS_DISTANCE,
-                proState.focusDistance.coerceIn(0f, info.minFocusDistance)
-            )
+        if (currentMode == CameraMode.PRO) {
+            val fMode = if (!proState.isAutoFocus && proState.focusMode == FocusModeOption.CONTINUOUS_PICTURE) {
+                FocusModeOption.MANUAL
+            } else {
+                proState.focusMode
+            }
+            when (fMode) {
+                FocusModeOption.MANUAL -> {
+                    if (info.minFocusDistance > 0f) {
+                        builder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
+                        builder.set(
+                            CaptureRequest.LENS_FOCUS_DISTANCE,
+                            proState.focusDistance.coerceIn(0f, info.minFocusDistance)
+                        )
+                    } else {
+                        builder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_AUTO)
+                    }
+                }
+                FocusModeOption.INFINITY -> {
+                    builder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
+                    if (info.minFocusDistance > 0f) {
+                        builder.set(CaptureRequest.LENS_FOCUS_DISTANCE, 0f)
+                    }
+                }
+                FocusModeOption.LOCKED -> {
+                    builder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
+                    if (info.minFocusDistance > 0f) {
+                        builder.set(
+                            CaptureRequest.LENS_FOCUS_DISTANCE,
+                            proState.focusDistance.coerceIn(0f, info.minFocusDistance)
+                        )
+                    }
+                }
+                else -> {
+                    val requestedAf = fMode.camera2AfMode
+                    val fallbackAf = if (isVideo) {
+                        CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO
+                    } else {
+                        CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE
+                    }
+                    val resolvedAf = if (info.availableAfModes.isEmpty() || info.availableAfModes.contains(requestedAf)) {
+                        requestedAf
+                    } else {
+                        fallbackAf
+                    }
+                    builder.set(CaptureRequest.CONTROL_AF_MODE, resolvedAf)
+                }
+            }
         } else if (isSuperMacro) {
-            builder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_MACRO)
+            val macroAf = if (info.availableAfModes.isEmpty() ||
+                info.availableAfModes.contains(CaptureRequest.CONTROL_AF_MODE_MACRO)
+            ) {
+                CaptureRequest.CONTROL_AF_MODE_MACRO
+            } else {
+                CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE
+            }
+            builder.set(CaptureRequest.CONTROL_AF_MODE, macroAf)
         } else {
             val afMode = if (isVideo) {
                 CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO
@@ -1220,8 +1474,11 @@ class Camera2Engine(
             builder.set(CaptureRequest.CONTROL_AF_MODE, afMode)
         }
 
-        // White Balance
-        if (currentMode == CameraMode.PRO && !proState.isAutoWb && info.supportsManualPostProcessing) {
+        // White Balance (all 9 presets + 1000K-15000K manual Kelvin)
+        val useManualKelvin = currentMode == CameraMode.PRO &&
+            (proState.wbPreset == WhiteBalancePreset.MANUAL || !proState.isAutoWb) &&
+            info.supportsManualPostProcessing
+        if (useManualKelvin) {
             builder.set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_OFF)
             builder.set(
                 CaptureRequest.COLOR_CORRECTION_MODE,
@@ -1231,9 +1488,34 @@ class Camera2Engine(
                 CaptureRequest.COLOR_CORRECTION_GAINS,
                 ImageProcessingPipeline.kelvinToRggbGains(proState.whiteBalanceKelvin)
             )
+        } else if (currentMode == CameraMode.PRO && proState.wbPreset != WhiteBalancePreset.AUTO) {
+            val requestedAwb = proState.wbPreset.camera2AwbMode
+            val resolvedAwb = if (info.availableAwbModes.isEmpty() || info.availableAwbModes.contains(requestedAwb)) {
+                requestedAwb
+            } else {
+                CaptureRequest.CONTROL_AWB_MODE_AUTO
+            }
+            builder.set(CaptureRequest.COLOR_CORRECTION_MODE, CaptureRequest.COLOR_CORRECTION_MODE_FAST)
+            builder.set(CaptureRequest.CONTROL_AWB_MODE, resolvedAwb)
         } else {
+            builder.set(CaptureRequest.COLOR_CORRECTION_MODE, CaptureRequest.COLOR_CORRECTION_MODE_FAST)
             builder.set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
         }
+
+        // Hardware Face Detection (active in live preview; paused during video recording for zero frame drops)
+        val wantFaces = settingsState.faceDetectionEnabled &&
+            info.supportsFaceDetection &&
+            !isRecordingVideo &&
+            !isSlowMoSession
+        val faceDetectMode = when {
+            !wantFaces -> CaptureRequest.STATISTICS_FACE_DETECT_MODE_OFF
+            info.availableFaceDetectModes.contains(CaptureRequest.STATISTICS_FACE_DETECT_MODE_SIMPLE) ->
+                CaptureRequest.STATISTICS_FACE_DETECT_MODE_SIMPLE
+            info.availableFaceDetectModes.contains(CaptureRequest.STATISTICS_FACE_DETECT_MODE_FULL) ->
+                CaptureRequest.STATISTICS_FACE_DETECT_MODE_FULL
+            else -> CaptureRequest.STATISTICS_FACE_DETECT_MODE_OFF
+        }
+        builder.set(CaptureRequest.STATISTICS_FACE_DETECT_MODE, faceDetectMode)
 
         val effectiveZoom = if (isSuperMacro) maxOf(zoomRatio, 2.0f) else zoomRatio
         applyZoomToBuilder(builder, info, effectiveZoom)
@@ -1304,7 +1586,8 @@ class Camera2Engine(
         }
     }
 
-    fun captureStillOrMode() {
+    fun captureStillOrMode(autoLevelRollDeg: Float = 0f) {
+        captureRollDegSnapshot = autoLevelRollDeg
         if (isVideoCategory()) {
             toggleVideoRecording()
             return
@@ -1817,12 +2100,17 @@ class Camera2Engine(
         val handler = backgroundHandler ?: return
         val rawSize = activeRawVideoSize ?: info.rawVideoSize ?: return
         val targetFps = activeRawVideoTargetFps.coerceIn(5, 30)
+        val hasAudioPerm = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
 
         rawVideoRecorder.start(
             chars = chars,
             size = rawSize,
             effectiveTargetFps = targetFps,
             orientationDegrees = computeJpegOrientation(info),
+            recordAudio = !settingsState.muteAudioAndShutter && hasAudioPerm,
             onProgress = { progress ->
                 val total = progress.framesWritten + progress.framesDropped
                 val dropPct = if (total > 0) (progress.framesDropped * 100f / total).coerceIn(0f, 100f) else 0f
@@ -1839,7 +2127,7 @@ class Camera2Engine(
                         activeWidth = progress.size.width,
                         activeHeight = progress.size.height,
                         activeResolutionLabel = "${progress.size.width}×${progress.size.height}",
-                        activeFormatLabel = "RAW DNG",
+                        activeFormatLabel = "RAW .DNG",
                         isRawVideo = true,
                         rawFramesWritten = progress.framesWritten
                     )
@@ -1859,7 +2147,7 @@ class Camera2Engine(
             VideoRecordingStateGuard.setRecordingActive(false)
             runCatching { builder.removeTarget(rReader.surface) }
             rawVideoRecorder.stopAndFinalize(discard = true)
-            callbacks.onError("RAW video start failed: ${e.message}")
+            callbacks.onError("CinemaDNG RAW video start failed: ${e.message}")
         }
     }
 
@@ -1875,7 +2163,8 @@ class Camera2Engine(
         if (builder != null && rReader != null && session != null && handler != null) {
             runCatching {
                 builder.removeTarget(rReader.surface)
-                session.setRepeatingRequest(builder.build(), null, handler)
+                currentCameraInfo?.let { applyCommonRequestSettings(builder, it, isVideo = true) }
+                session.setRepeatingRequest(builder.build(), activeRepeatingCaptureCallback(), handler)
             }
         }
 
@@ -1896,7 +2185,7 @@ class Camera2Engine(
                         activeWidth = summary.size.width,
                         activeHeight = summary.size.height,
                         activeResolutionLabel = "${summary.size.width}×${summary.size.height}",
-                        activeFormatLabel = "RAW DNG",
+                        activeFormatLabel = "RAW .DNG",
                         isRawVideo = true,
                         rawFramesWritten = summary.framesWritten
                     )
@@ -1904,19 +2193,25 @@ class Camera2Engine(
                 val firstUri = summary.firstFrameUri
                 if (firstUri != null && summary.framesWritten > 0) {
                     val fpsTxt = String.format(Locale.US, "%.1ffps", summary.measuredFps)
-                    val dropTxt = String.format(Locale.US, "%.1f%%", summary.droppedPercent)
+                    val audioTag = if (summary.audioUri != null) " + WAV" else ""
                     callbacks.onMediaSaved(
                         CapturedMediaItem(
                             uri = firstUri,
-                            fileName = "${summary.sequenceFolderName} (${summary.framesWritten} DNG)",
+                            fileName = "${summary.sequenceFolderName} (${summary.framesWritten} .DNG)",
                             kind = MediaKind.RAW_VIDEO,
                             timestampMs = System.currentTimeMillis(),
-                            metadataSummary = "CinemaDNG RAW · ${summary.size.width}×${summary.size.height} · $fpsTxt · ${summary.framesWritten} frames · drop $dropTxt",
-                            isVideo = false
+                            metadataSummary = "16-bit CinemaDNG RAW · ${summary.size.width}×${summary.size.height} · $fpsTxt · ${summary.framesWritten} DNG$audioTag · Documents/Optic600_RAW",
+                            isVideo = true,
+                            rawSequenceFolderName = summary.sequenceFolderName,
+                            rawPreviewStreamPath = summary.previewStreamPath,
+                            rawAudioUri = summary.audioUri,
+                            rawFrameCount = summary.framesWritten,
+                            rawFps = summary.measuredFps.coerceAtLeast(1f),
+                            rawOrientationDeg = summary.orientationDeg
                         )
                     )
                 } else {
-                    callbacks.onError("RAW video captured 0 DNG frames")
+                    callbacks.onError("CinemaDNG RAW captured 0 .dng frames")
                 }
             }
         }
@@ -1927,6 +2222,15 @@ class Camera2Engine(
         val info = currentCameraInfo ?: return
         val pSurface = previewSurface ?: return
         val handler = backgroundHandler ?: return
+
+        if (isRawVideoSession && rawVideoReader != null) {
+            startRawVideoRecordingInternal()
+            return
+        }
+        if (settingsState.videoFormat.isRawVideo) {
+            callbacks.onError("16-bit CinemaDNG RAW requires Rear Main RAW sensor — switch to Rear Main lens")
+            return
+        }
 
         recordPressRealtimeMs = SystemClock.elapsedRealtime()
         firstRecordedFrameSeen = false
@@ -2149,7 +2453,8 @@ class Camera2Engine(
             if (builder != null && persistentSurface != null && session != null && handler != null) {
                 runCatching {
                     builder.removeTarget(persistentSurface)
-                    session.setRepeatingRequest(builder.build(), null, handler)
+                    currentCameraInfo?.let { applyCommonRequestSettings(builder, it, isVideo = true) }
+                    session.setRepeatingRequest(builder.build(), activeRepeatingCaptureCallback(), handler)
                 }
             }
 
@@ -2569,6 +2874,14 @@ class Camera2Engine(
             activeLog == CameraLogProfile.NONE
         val effectiveFmt = effectivePhotoFormat()
         val (_, residualZoom) = if (info != null) computeHardwareAndResidualZoom(info, zoomRatio) else (1f to 1f)
+        val autoLevelDeg = if (settingsState.autoLevelEnabled &&
+            abs(captureRollDegSnapshot) >= 0.4f &&
+            abs(captureRollDegSnapshot) <= 45f
+        ) {
+            captureRollDegSnapshot
+        } else {
+            0f
+        }
         val hasPixelTransform = activeFilter != CameraFilter.ORIGINAL ||
             activeLog != CameraLogProfile.NONE ||
             applyHdrRollOff ||
@@ -2578,7 +2891,8 @@ class Camera2Engine(
             scanDoc ||
             underwater ||
             portraitBokeh ||
-            residualZoom > 1.02f
+            residualZoom > 1.02f ||
+            abs(autoLevelDeg) >= 0.4f
 
         val location = if (settingsState.locationTagEnabled) storage.getLastKnownCoarseLocation() else null
         val prefix = when (kind) {
@@ -2607,7 +2921,8 @@ class Camera2Engine(
                 logProfile = activeLog,
                 useGpuAcceleration = settingsState.gpuAccelerationEnabled,
                 applyRealisticHdrRollOff = applyHdrRollOff,
-                fullViewportRatio = fullViewportRatio
+                fullViewportRatio = fullViewportRatio,
+                autoLevelRollDeg = autoLevelDeg
             )
             val resolvedFmt = if (effectiveFmt == PhotoFormatOption.HEIC_HIGH_EFFICIENCY) {
                 PhotoFormatOption.WEBP_HIGH

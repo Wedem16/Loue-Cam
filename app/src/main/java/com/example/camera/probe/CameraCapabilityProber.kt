@@ -198,6 +198,31 @@ class CameraCapabilityProber(private val context: Context) {
                 ?: Range(0, 0)
             val evStep = chars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP)?.toFloat() ?: 0f
 
+            // Compute exact horizontal & vertical optical view angles (FOV) from physical sensor size & focal length
+            val physSize = chars.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)
+            val (hFovDeg, vFovDeg) = if (physSize != null && focalLengthMm != null && focalLengthMm > 0f) {
+                val h = Math.toDegrees(2.0 * kotlin.math.atan((physSize.width / (2.0 * focalLengthMm)))).toFloat()
+                val v = Math.toDegrees(2.0 * kotlin.math.atan((physSize.height / (2.0 * focalLengthMm)))).toFloat()
+                h to v
+            } else {
+                0f to 0f
+            }
+            val tonemapMaxPoints = (chars.get(CameraCharacteristics.TONEMAP_MAX_CURVE_POINTS) ?: 64).coerceAtLeast(16)
+            val faceDetectModes = chars.get(CameraCharacteristics.STATISTICS_INFO_AVAILABLE_FACE_DETECT_MODES)
+                ?.toList().orEmpty()
+            val maxFaceCount = chars.get(CameraCharacteristics.STATISTICS_INFO_MAX_FACE_COUNT) ?: 0
+            val supportsFaceDetect = maxFaceCount > 0 && faceDetectModes.any {
+                it != CameraCharacteristics.STATISTICS_FACE_DETECT_MODE_OFF
+            }
+            val sceneModes = chars.get(CameraCharacteristics.CONTROL_AVAILABLE_SCENE_MODES)
+                ?.toList().orEmpty()
+            val awbModes = chars.get(CameraCharacteristics.CONTROL_AWB_AVAILABLE_MODES)
+                ?.toList().orEmpty()
+            val afModes = chars.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES)
+                ?.toList().orEmpty()
+            val aeModes = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_MODES)
+                ?.toList().orEmpty()
+
             val lensBadge = deriveZoomBadge(facing, focalLengthMm, rearIds.indexOf(cameraId))
             val lensTitle = deriveLensTitle(facing, lensBadge, aperture, focalLengthMm)
 
@@ -250,7 +275,17 @@ class CameraCapabilityProber(private val context: Context) {
                         Honor600ReferenceSpecs.REAR_SPEC
                     } else {
                         Honor600ReferenceSpecs.FRONT_SPEC
-                    }
+                    },
+                    horizontalViewAngleDeg = hFovDeg,
+                    verticalViewAngleDeg = vFovDeg,
+                    tonemapMaxCurvePoints = tonemapMaxPoints,
+                    supportsFaceDetection = supportsFaceDetect,
+                    maxFaceCount = maxFaceCount,
+                    availableFaceDetectModes = faceDetectModes,
+                    availableSceneModes = sceneModes,
+                    availableAwbModes = awbModes,
+                    availableAfModes = afModes,
+                    availableAeModes = aeModes
                 )
             )
         }
@@ -343,7 +378,14 @@ class CameraCapabilityProber(private val context: Context) {
     ): Map<String, List<Int>> {
         val aeMaxFps = aeFpsRanges.maxOfOrNull { it.upper } ?: 30
         val has60FpsAeRange = aeFpsRanges.any { it.upper >= 60 }
-        val targets = listOf(Size(3840, 2160), Size(1920, 1080), Size(1280, 720))
+        val targets = listOf(
+            Size(3840, 2160),
+            Size(3840, 1644),
+            Size(2560, 1440),
+            Size(2560, 1080),
+            Size(1920, 1080),
+            Size(1280, 720)
+        )
         val out = linkedMapOf<String, List<Int>>()
         for (target in targets) {
             val matched = findMatchingVideoSize(videoSizes, target.width, target.height) ?: continue

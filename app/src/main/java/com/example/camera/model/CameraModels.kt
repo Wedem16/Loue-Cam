@@ -1,5 +1,6 @@
 package com.example.camera.model
 
+import android.hardware.camera2.CameraMetadata
 import android.net.Uri
 import android.util.Range
 import android.util.Size
@@ -43,8 +44,70 @@ enum class FlashMode(val label: String) {
     OFF("Off"),
     AUTO("Auto"),
     ON("On"),
+    RED_EYE("Red-Eye"),
     TORCH("Torch")
 }
+
+enum class FocusModeOption(
+    val shortLabel: String,
+    val label: String,
+    val camera2AfMode: Int
+) {
+    CONTINUOUS_PICTURE("AF-C", "Continuous Picture", CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE),
+    CONTINUOUS_VIDEO("AF-V", "Continuous Video", CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_VIDEO),
+    AUTO("AF-S", "Single Auto", CameraMetadata.CONTROL_AF_MODE_AUTO),
+    MACRO("Macro", "Macro Close-up", CameraMetadata.CONTROL_AF_MODE_MACRO),
+    INFINITY("Inf ∞", "Infinity Focus", CameraMetadata.CONTROL_AF_MODE_OFF),
+    LOCKED("AF-L", "Focus Locked", CameraMetadata.CONTROL_AF_MODE_OFF),
+    EDOF("EDOF", "Extended Depth", CameraMetadata.CONTROL_AF_MODE_EDOF),
+    MANUAL("MF", "Manual Focus", CameraMetadata.CONTROL_AF_MODE_OFF)
+}
+
+enum class WhiteBalancePreset(
+    val shortLabel: String,
+    val label: String,
+    val camera2AwbMode: Int
+) {
+    AUTO("AWB", "Auto", CameraMetadata.CONTROL_AWB_MODE_AUTO),
+    MANUAL("Kelvin", "Manual (1000–15000K)", CameraMetadata.CONTROL_AWB_MODE_OFF),
+    INCANDESCENT("Incan", "Incandescent", CameraMetadata.CONTROL_AWB_MODE_INCANDESCENT),
+    FLUORESCENT("Fluor", "Fluorescent", CameraMetadata.CONTROL_AWB_MODE_FLUORESCENT),
+    WARM_FLUORESCENT("W-Flr", "Warm Fluorescent", CameraMetadata.CONTROL_AWB_MODE_WARM_FLUORESCENT),
+    DAYLIGHT("Day", "Daylight", CameraMetadata.CONTROL_AWB_MODE_DAYLIGHT),
+    CLOUDY_DAYLIGHT("Cloudy", "Cloudy Daylight", CameraMetadata.CONTROL_AWB_MODE_CLOUDY_DAYLIGHT),
+    TWILIGHT("Twil", "Twilight", CameraMetadata.CONTROL_AWB_MODE_TWILIGHT),
+    SHADE("Shade", "Shade", CameraMetadata.CONTROL_AWB_MODE_SHADE)
+}
+
+enum class CameraSceneMode(
+    val label: String,
+    val shortLabel: String,
+    val camera2SceneMode: Int
+) {
+    AUTO("Auto", "AUTO", CameraMetadata.CONTROL_SCENE_MODE_DISABLED),
+    ACTION("Action", "ACTN", CameraMetadata.CONTROL_SCENE_MODE_ACTION),
+    PORTRAIT("Portrait", "PORT", CameraMetadata.CONTROL_SCENE_MODE_PORTRAIT),
+    LANDSCAPE("Landscape", "LAND", CameraMetadata.CONTROL_SCENE_MODE_LANDSCAPE),
+    NIGHT("Night", "NGHT", CameraMetadata.CONTROL_SCENE_MODE_NIGHT),
+    NIGHT_PORTRAIT("Night Portrait", "N-PT", CameraMetadata.CONTROL_SCENE_MODE_NIGHT_PORTRAIT),
+    THEATRE("Theatre", "THTR", CameraMetadata.CONTROL_SCENE_MODE_THEATRE),
+    BEACH("Beach", "BCH", CameraMetadata.CONTROL_SCENE_MODE_BEACH),
+    SNOW("Snow", "SNOW", CameraMetadata.CONTROL_SCENE_MODE_SNOW),
+    SUNSET("Sunset", "SNST", CameraMetadata.CONTROL_SCENE_MODE_SUNSET),
+    FIREWORKS("Fireworks", "FWRK", CameraMetadata.CONTROL_SCENE_MODE_FIREWORKS),
+    SPORTS("Sports", "SPRT", CameraMetadata.CONTROL_SCENE_MODE_SPORTS),
+    PARTY("Party", "PRTY", CameraMetadata.CONTROL_SCENE_MODE_PARTY),
+    CANDLELIGHT("Candlelight", "CNDL", CameraMetadata.CONTROL_SCENE_MODE_CANDLELIGHT)
+}
+
+data class DetectedFaceBox(
+    val id: Int,
+    val left: Float,
+    val top: Float,
+    val right: Float,
+    val bottom: Float,
+    val score: Int
+)
 
 enum class GridOverlayType(val label: String) {
     NONE("Off"),
@@ -68,6 +131,9 @@ enum class NightSkyDenoiseMode(val label: String, val description: String) {
 
 enum class VideoResolutionOption(val label: String, val shortLabel: String, val width: Int, val height: Int) {
     UHD_4K("4K UHD (3840×2160)", "4K", 3840, 2160),
+    UHD_4K_CINE("4K Cinema 21:9 (3840×1644)", "4K 21:9", 3840, 1644),
+    QHD_1440("2K QHD (2560×1440)", "2K QHD", 2560, 1440),
+    FHD_CINE("2K Cinema 21:9 (2560×1080)", "2K 21:9", 2560, 1080),
     FHD_1080("1080p FHD (1920×1080)", "1080P", 1920, 1080),
     HD_720("720p HD (1280×720)", "720P", 1280, 720)
 }
@@ -88,11 +154,11 @@ enum class VideoFormatOption(
     val isRawVideo: Boolean = false
 ) {
     RAW_DNG_VIDEO(
-        label = "RAW Video (10-bit Flat ISP)",
-        shortLabel = "RAW",
-        description = "Playable high-bitrate 10-bit RAW-grade MP4 with flat unprocessed ISP & audio",
-        usesHevc = true,
-        isHdr10Bit = true,
+        label = "RAW Video (16-bit CinemaDNG)",
+        shortLabel = "RAW .DNG",
+        description = "Genuine 16-bit Bayer .DNG frame sequence + PCM WAV audio in Documents/Optic600_RAW",
+        usesHevc = false,
+        isHdr10Bit = false,
         isRawVideo = true
     ),
     DOLBY_VISION_HDR(
@@ -170,6 +236,7 @@ enum class VideoFormatOption(
 
 enum class VideoBitrateOption(val label: String, val shortLabel: String, val bps: Int) {
     AUTO("Auto (Adaptive)", "Auto", 0),
+    MBPS_200("200 Mbps (Cinema Max)", "200M", 200_000_000),
     MBPS_150("150 Mbps (Pro Master)", "150M", 150_000_000),
     MBPS_100("100 Mbps (Master)", "100M", 100_000_000),
     MBPS_60("60 Mbps (High)", "60M", 60_000_000),
@@ -431,7 +498,17 @@ data class CameraDeviceInfo(
     val zoomRatioRange: ClosedFloatingPointRange<Float>,
     val exposureCompRange: Range<Int>,
     val exposureCompStep: Float,
-    val referenceSpec: Honor600SensorSpec
+    val referenceSpec: Honor600SensorSpec,
+    val horizontalViewAngleDeg: Float = 0f,
+    val verticalViewAngleDeg: Float = 0f,
+    val tonemapMaxCurvePoints: Int = 64,
+    val supportsFaceDetection: Boolean = false,
+    val maxFaceCount: Int = 0,
+    val availableFaceDetectModes: List<Int> = emptyList(),
+    val availableSceneModes: List<Int> = emptyList(),
+    val availableAwbModes: List<Int> = emptyList(),
+    val availableAfModes: List<Int> = emptyList(),
+    val availableAeModes: List<Int> = emptyList()
 ) {
     fun supportedFpsForResolution(width: Int, height: Int): List<Int> {
         val exact = supportedVideoFpsBySize["${width}x${height}"]
@@ -488,7 +565,10 @@ data class ProControlsState(
     val iso: Int = 200,
     val shutterTimeNs: Long = 20_000_000L, // 1/50s
     val focusDistance: Float = 0f,
+    val focusMode: FocusModeOption = FocusModeOption.CONTINUOUS_PICTURE,
     val whiteBalanceKelvin: Int = 5200,
+    val wbPreset: WhiteBalancePreset = WhiteBalancePreset.AUTO,
+    val sceneMode: CameraSceneMode = CameraSceneMode.AUTO,
     val exposureCompSteps: Int = 0,
     val isAutoIso: Boolean = true,
     val isAutoShutter: Boolean = true,
@@ -546,6 +626,8 @@ data class CameraSettingsState(
     val quickLaunchAction: String = "Double-press Volume Down",
     val gridOverlay: GridOverlayType = GridOverlayType.NONE,
     val levelEnabled: Boolean = true,
+    val autoLevelEnabled: Boolean = false,
+    val faceDetectionEnabled: Boolean = true,
     val muteAudioAndShutter: Boolean = false,
     val mirrorFrontCamera: Boolean = true,
     val floatingShutterEnabled: Boolean = false,
@@ -659,8 +741,17 @@ data class CapturedMediaItem(
     val metadataSummary: String,
     val isVideo: Boolean = false,
     val pairedOriginalUri: Uri? = null,
-    val aiEnhancementSummary: String? = null
-)
+    val aiEnhancementSummary: String? = null,
+    val rawSequenceFolderName: String? = null,
+    val rawPreviewStreamPath: String? = null,
+    val rawAudioUri: Uri? = null,
+    val rawFrameCount: Int = 0,
+    val rawFps: Float = 0f,
+    val rawOrientationDeg: Int = 0
+) {
+    val isRawVideoSequence: Boolean
+        get() = kind == MediaKind.RAW_VIDEO && rawFrameCount > 0 && !rawPreviewStreamPath.isNullOrBlank()
+}
 
 data class FocusReticleState(
     val normalizedX: Float,

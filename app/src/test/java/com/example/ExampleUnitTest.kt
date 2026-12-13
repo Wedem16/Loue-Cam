@@ -619,4 +619,69 @@ class ExampleUnitTest {
     assertEquals(0, com.example.ui.components.verticalFractionToExposureStep(0.5f, -12, 12))
     assertEquals(-12, com.example.ui.components.verticalFractionToExposureStep(1f, -12, 12))
   }
+
+  @Test
+  fun `raw video format is genuine non-hevc cinemadng with valid wav header and chronological preview stream`() {
+    val rawFmt = com.example.camera.model.VideoFormatOption.RAW_DNG_VIDEO
+    assertTrue(rawFmt.isRawVideo)
+    assertFalse("RAW video must not be flagged as HEVC", rawFmt.usesHevc)
+    assertFalse("RAW video must not be flagged as compressed HDR10", rawFmt.isHdr10Bit)
+
+    // Verify 44-byte PCM RIFF/WAVE header structure
+    val wavHeader = com.example.camera.engine.RawVideoRecorder.buildWavHeader(
+      sampleRate = 48_000,
+      channels = 1,
+      bitsPerSample = 16,
+      pcmDataBytes = 96_000L
+    )
+    assertEquals(44, wavHeader.size)
+    assertEquals("RIFF", String(wavHeader, 0, 4, Charsets.US_ASCII))
+    assertEquals("WAVE", String(wavHeader, 8, 4, Charsets.US_ASCII))
+    assertEquals("fmt ", String(wavHeader, 12, 4, Charsets.US_ASCII))
+    assertEquals("data", String(wavHeader, 36, 4, Charsets.US_ASCII))
+    val bb = java.nio.ByteBuffer.wrap(wavHeader).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+    assertEquals(96_036, bb.getInt(4))
+    assertEquals(48_000, bb.getInt(24))
+    assertEquals(96_000, bb.getInt(40))
+
+    // Verify indexed CinemaDNG preview stream sorts concurrent worker frames chronologically
+    val tmp = java.io.File.createTempFile("optic600_raw_test_", ".rvid")
+    try {
+      java.io.DataOutputStream(java.io.FileOutputStream(tmp)).use { dos ->
+        // Write out of order (frame 3, frame 1, frame 2)
+        val f3 = byteArrayOf(3, 3, 3, 3)
+        val f1 = byteArrayOf(1, 1)
+        val f2 = byteArrayOf(2, 2, 2)
+        dos.writeInt(3); dos.writeInt(f3.size); dos.write(f3)
+        dos.writeInt(1); dos.writeInt(f1.size); dos.write(f1)
+        dos.writeInt(2); dos.writeInt(f2.size); dos.write(f2)
+      }
+      val parsed = com.example.ui.components.parseRawPreviewStreamIndex(tmp.absolutePath)
+      assertEquals(3, parsed.size)
+      assertEquals(listOf(1, 2, 3), parsed.map { it.frameIndex })
+      assertEquals(listOf(2, 3, 4), parsed.map { it.byteLength })
+    } finally {
+      tmp.delete()
+    }
+  }
+
+  @Test
+  fun `honor vkj nx9 camera2 feature catalogs cover all flash, focus, wb, scene, video res, and 200mbps bitrate options`() {
+    assertEquals(6, VideoResolutionOption.entries.size)
+    assertTrue(VideoResolutionOption.entries.any { it.width == 3840 && it.height == 1644 })
+    assertTrue(VideoResolutionOption.entries.any { it.width == 2560 && it.height == 1440 })
+    assertTrue(VideoResolutionOption.entries.any { it.width == 2560 && it.height == 1080 })
+    assertEquals(200_000_000, VideoBitrateOption.MBPS_200.bps)
+
+    assertEquals(5, com.example.camera.model.FlashMode.entries.size)
+    assertTrue(com.example.camera.model.FlashMode.entries.contains(com.example.camera.model.FlashMode.RED_EYE))
+
+    assertEquals(8, com.example.camera.model.FocusModeOption.entries.size)
+    assertEquals(9, com.example.camera.model.WhiteBalancePreset.entries.size)
+    assertEquals(14, com.example.camera.model.CameraSceneMode.entries.size)
+
+    val defaults = com.example.camera.model.CameraSettingsState()
+    assertTrue(defaults.faceDetectionEnabled)
+    assertFalse(defaults.autoLevelEnabled)
+  }
 }

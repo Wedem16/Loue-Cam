@@ -306,4 +306,49 @@ class ExampleRobolectricTest {
     val allIntraFormat = HardwareVideoRecorder.buildMediaFormatForPlan(allIntraPlan)
     assertEquals(0, allIntraFormat.getInteger(MediaFormat.KEY_I_FRAME_INTERVAL))
   }
+
+  @Test
+  fun `extended 1000K to 15000K white balance, 512-pt tonemap curve, and auto-level straighten work cleanly`() {
+    val lowKelvin1000 = com.example.camera.processing.ImageProcessingPipeline.kelvinToRggbGains(1000)
+    val neutral5500 = com.example.camera.processing.ImageProcessingPipeline.kelvinToRggbGains(5500)
+    val highKelvin15000 = com.example.camera.processing.ImageProcessingPipeline.kelvinToRggbGains(15000)
+    // Camera WB compensation: low Kelvin (warm source) boosts blue to cool; high Kelvin (cool source) boosts red to warm
+    assertTrue("1000K WB compensation should boost blue over red", lowKelvin1000.blue > lowKelvin1000.red)
+    assertTrue("15000K WB compensation should boost red over blue", highKelvin15000.red > highKelvin15000.blue)
+    assertTrue("All gains must be finite positive", lowKelvin1000.red > 0f && neutral5500.greenEven > 0f && highKelvin15000.blue > 0f)
+
+    // Tonemap curve scales smoothly up to 128 points when hardware reports 512 max curve points
+    val highResCurve = com.example.camera.processing.CameraLogEngine.buildCamera2TonemapCurve(
+      com.example.camera.model.CameraLogProfile.ARRI_LOGC4,
+      maxCurvePoints = 512
+    )
+    assertEquals(128, highResCurve.getPointCount(android.hardware.camera2.params.TonemapCurve.CHANNEL_RED))
+    assertEquals(128, highResCurve.getPointCount(android.hardware.camera2.params.TonemapCurve.CHANNEL_GREEN))
+    assertEquals(128, highResCurve.getPointCount(android.hardware.camera2.params.TonemapCurve.CHANNEL_BLUE))
+
+    // Auto-level straighten preserves exact dimensions, respects deadzone, and inscribes all 4 corners strictly inside source
+    val src = android.graphics.Bitmap.createBitmap(400, 300, android.graphics.Bitmap.Config.ARGB_8888)
+    assertTrue("Sub-deadzone tilt should return original bitmap", com.example.camera.processing.ImageProcessingPipeline.applyAutoLevelStraighten(src, 0.2f) === src)
+    val deg = 8.5f
+    val zoom = com.example.camera.processing.ImageProcessingPipeline.computeAutoLevelInscribedZoom(400, 300, deg)
+    assertTrue("Zoom factor must exceed 1.0 to crop rotated corners", zoom > 1.15f)
+    val rad = Math.toRadians(deg.toDouble())
+    val cosA = kotlin.math.cos(rad)
+    val sinA = kotlin.math.sin(rad)
+    // Verify all 4 destination corners inverse-map strictly inside [-200, 200] x [-150, 150] (zero black wedges)
+    for (sx in listOf(-200.0, 200.0)) {
+      for (sy in listOf(-150.0, 150.0)) {
+        val ix = (sx * cosA + sy * sinA) / zoom
+        val iy = (-sx * sinA + sy * cosA) / zoom
+        assertTrue("Inverse-mapped corner x=$ix must stay strictly inside [-200, 200]", kotlin.math.abs(ix) < 200.0)
+        assertTrue("Inverse-mapped corner y=$iy must stay strictly inside [-150, 150]", kotlin.math.abs(iy) < 150.0)
+      }
+    }
+    val leveled = com.example.camera.processing.ImageProcessingPipeline.applyAutoLevelStraighten(src, deg)
+    assertEquals(400, leveled.width)
+    assertEquals(300, leveled.height)
+    assertFalse("Leveled bitmap must be a new straightened frame", leveled === src)
+    src.recycle()
+    leveled.recycle()
+  }
 }

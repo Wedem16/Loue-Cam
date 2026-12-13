@@ -31,6 +31,7 @@ import androidx.compose.material.icons.outlined.AspectRatio
 import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.Bolt
 import androidx.compose.material.icons.outlined.CenterFocusStrong
+import androidx.compose.material.icons.outlined.Face
 import androidx.compose.material.icons.outlined.Flip
 import androidx.compose.material.icons.outlined.GridOn
 import androidx.compose.material.icons.outlined.HdrOn
@@ -551,10 +552,28 @@ fun SettingsScreen(
                     SettingsSwitchRow(
                         icon = Icons.Outlined.Straighten,
                         title = "Level",
-                        subtitle = null,
+                        subtitle = "Display live gyroscope spirit level on viewfinder.",
                         checked = s.levelEnabled,
                         testTag = "setting_level",
                         onCheckedChange = { v -> onUpdateSettings { it.copy(levelEnabled = v) } }
+                    )
+                    CardDivider()
+                    SettingsSwitchRow(
+                        icon = Icons.Outlined.Straighten,
+                        title = "Auto-level photos",
+                        subtitle = "Automatically straighten tilted photo horizons using gyro roll angle.",
+                        checked = s.autoLevelEnabled,
+                        testTag = "setting_auto_level",
+                        onCheckedChange = { v -> onUpdateSettings { it.copy(autoLevelEnabled = v) } }
+                    )
+                    CardDivider()
+                    SettingsSwitchRow(
+                        icon = Icons.Outlined.Face,
+                        title = "Face detection",
+                        subtitle = "Real-time Camera2 hardware face tracking boxes on viewfinder.",
+                        checked = s.faceDetectionEnabled,
+                        testTag = "setting_face_detection",
+                        onCheckedChange = { v -> onUpdateSettings { it.copy(faceDetectionEnabled = v) } }
                     )
                     CardDivider()
                     SettingsSwitchRow(
@@ -683,10 +702,12 @@ fun SettingsScreen(
             title = "Video Format & RAW / HDR",
             options = VideoFormatOption.entries.map { fmt ->
                 val desc = if (fmt.isRawVideo) {
-                    if (activeCam?.supportsTenBitHdrVideo == true) {
-                        "Playable 10-bit Flat-ISP RAW-grade MP4 video (unprocessed sensor curve + audio)"
+                    if (activeCam?.supportsRawVideo == true) {
+                        val sz = activeCam.rawVideoSize
+                        val resTxt = if (sz != null) "${sz.width}×${sz.height}" else "RAW"
+                        "Genuine 16-bit Bayer .DNG sequence ($resTxt @ up to ${activeCam.maxRawVideoFps}fps) + WAV audio in Documents/Optic600_RAW"
                     } else {
-                        "Playable high-bitrate Flat-ISP RAW-grade MP4 video (unprocessed sensor curve + audio)"
+                        "Genuine 16-bit CinemaDNG .DNG sequence (uses Rear Main RAW_SENSOR lens)"
                     }
                 } else {
                     fmt.description

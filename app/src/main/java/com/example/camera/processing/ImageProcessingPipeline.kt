@@ -261,11 +261,14 @@ object ImageProcessingPipeline {
         useGpuAcceleration: Boolean = true,
         applyRealisticHdrRollOff: Boolean = false,
         fullViewportRatio: Float = AspectRatioOption.RATIO_FULL.ratio,
-        rotationDegrees: Int = 0
+        rotationDegrees: Int = 0,
+        autoLevelRollDeg: Float = 0f
     ): ByteArray = withContext(Dispatchers.Default) {
         val safeDigitalZoom = digitalZoomScale.coerceIn(1.0f, 30.0f)
         val normRotation = ((rotationDegrees % 360) + 360) % 360
+        val effectiveAutoLevelDeg = if (abs(autoLevelRollDeg) in 0.4f..45f) autoLevelRollDeg else 0f
         val needsEdit = normRotation != 0 ||
+            effectiveAutoLevelDeg != 0f ||
             filter != CameraFilter.ORIGINAL ||
             logProfile != CameraLogProfile.NONE ||
             applyRealisticHdrRollOff ||
@@ -300,8 +303,8 @@ object ImageProcessingPipeline {
             }
         ) ?: return@withContext rawBytes
 
-        // Apply rotation + mirror in one transform when needed (avoids intermediate JPEG re-encoding)
-        val oriented = if (normRotation != 0 || mirrorHorizontal) {
+        // Apply orientation rotation, mirror, and Auto-Level horizon straightening cleanly
+        val baseOriented = if (normRotation != 0 || mirrorHorizontal) {
             val matrix = Matrix()
             if (normRotation != 0) {
                 matrix.postRotate(normRotation.toFloat())
@@ -314,6 +317,13 @@ object ImageProcessingPipeline {
             }
         } else {
             decoded
+        }
+        val oriented = if (effectiveAutoLevelDeg != 0f) {
+            applyAutoLevelStraighten(baseOriented, -effectiveAutoLevelDeg).also {
+                if (it != baseOriented) baseOriented.recycle()
+            }
+        } else {
+            baseOriented
         }
 
         // Aspect ratio crop
@@ -1189,26 +1199,66 @@ object ImageProcessingPipeline {
         return dst
     }
 
+    /**
+     * Computes the minimum zoom-in scale factor (>= 1.0) so rotating a [width] x [height] photo by
+     * [correctionDeg] fills the original frame cleanly with zero black corner wedges.
+     */
+    fun computeAutoLevelInscribedZoom(width: Int, height: Int, correctionDeg: Float): Float {
+        val clampedDeg = abs(correctionDeg.coerceIn(-45f, 45f))
+        if (clampedDeg < 0.35f || width <= 0 || height <= 0) return 1f
+        val w = width.toDouble()
+        val h = height.toDouble()
+        val rad = Math.toRadians(clampedDeg.toDouble())
+        val sinA = kotlin.math.sin(rad)
+        val cosA = kotlin.math.cos(rad)
+        val scaleW = (w * cosA + h * sinA) / w
+        val scaleH = (h * cosA + w * sinA) / h
+        return (max(scaleW, scaleH) * 1.01).toFloat().coerceIn(1f, 2.25f)
+    }
+
+    /**
+     * Straightens a tilted photo by rotating by [correctionDeg] and scaling to the largest
+     * inscribed clean rectangle in a single allocation so zero black corner wedges appear (Auto-Level).
+     */
+    fun applyAutoLevelStraighten(src: Bitmap, correctionDeg: Float): Bitmap {
+        val clampedDeg = correctionDeg.coerceIn(-45f, 45f)
+        if (abs(clampedDeg) < 0.35f) return src
+        val zoomIn = computeAutoLevelInscribedZoom(src.width, src.height, clampedDeg)
+
+        val out = Bitmap.createBitmap(src.width, src.height, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(out)
+        val matrix = Matrix().apply {
+            postTranslate(-src.width / 2f, -src.height / 2f)
+            postRotate(clampedDeg)
+            postScale(zoomIn, zoomIn)
+            postTranslate(src.width / 2f, src.height / 2f)
+        }
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+        canvas.drawBitmap(src, matrix, paint)
+        return out
+    }
+
     fun kelvinToRggbGains(kelvin: Int): RggbChannelVector {
-        val temp = kelvin.coerceIn(2500, 8500) / 100.0
+        // Full hardware Kelvin range 1000K (candlelight/deep warm) to 15000K (deep sky/cool)
+        val temp = kelvin.coerceIn(1000, 15000) / 100.0
         val red = if (temp <= 66.0) {
             1.0f
         } else {
-            (329.698727446 * (temp - 60.0).pow(-0.1332047592) / 255.0).toFloat().coerceIn(0.5f, 2.5f)
+            (329.698727446 * (temp - 60.0).pow(-0.1332047592) / 255.0).toFloat().coerceIn(0.45f, 2.5f)
         }
         val green = if (temp <= 66.0) {
-            ((99.4708025861 * ln(temp) - 161.1195681661) / 255.0).toFloat().coerceIn(0.5f, 2.0f)
+            ((99.4708025861 * ln(temp.coerceAtLeast(10.0)) - 161.1195681661) / 255.0).toFloat().coerceIn(0.35f, 2.0f)
         } else {
-            ((288.1221695283 * (temp - 60.0).pow(-0.0755148492)) / 255.0).toFloat().coerceIn(0.5f, 2.0f)
+            ((288.1221695283 * (temp - 60.0).pow(-0.0755148492)) / 255.0).toFloat().coerceIn(0.45f, 2.0f)
         }
         val blue = when {
             temp >= 66.0 -> 1.0f
-            temp <= 19.0 -> 0.4f
-            else -> ((138.5177312231 * ln(temp - 10.0) - 305.0447927307) / 255.0).toFloat().coerceIn(0.4f, 2.2f)
+            temp <= 19.0 -> 0.25f
+            else -> ((138.5177312231 * ln(temp - 10.0) - 305.0447927307) / 255.0).toFloat().coerceIn(0.25f, 2.2f)
         }
-        val gNorm = green.coerceAtLeast(0.4f)
-        val rGain = (2.0f - red / gNorm).coerceIn(0.8f, 3.0f)
-        val bGain = (2.0f - blue / gNorm).coerceIn(0.8f, 3.0f)
+        val gNorm = green.coerceAtLeast(0.35f)
+        val rGain = (2.0f - red / gNorm).coerceIn(0.75f, 3.4f)
+        val bGain = (2.0f - blue / gNorm).coerceIn(0.75f, 3.4f)
         return RggbChannelVector(rGain, 1.0f, 1.0f, bGain)
     }
 }

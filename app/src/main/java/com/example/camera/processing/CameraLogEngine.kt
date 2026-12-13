@@ -166,12 +166,12 @@ object CameraLogEngine {
     }
 
     /**
-     * Generates a 32-point monotonic TonemapCurve accepted by Camera2 HAL hardware
-     * (using linear sensor input so shadows stay clean, midtones remain properly exposed,
-     * and highlights roll off smoothly without clipping).
+     * Generates a high-precision monotonic TonemapCurve accepted by Camera2 HAL hardware,
+     * scaling sample count cleanly up to the device's TONEMAP_MAX_CURVE_POINTS (up to 128 pts
+     * on 512-point Qualcomm/HONOR ISPs for banding-free shadow gradation).
      */
-    fun buildCamera2TonemapCurve(profile: CameraLogProfile): TonemapCurve {
-        val samples = 32
+    fun buildCamera2TonemapCurve(profile: CameraLogProfile, maxCurvePoints: Int = 64): TonemapCurve {
+        val samples = maxCurvePoints.coerceIn(16, 128)
         val pts = FloatArray(samples * 2)
         var prevOut = 0f
         for (i in 0 until samples) {

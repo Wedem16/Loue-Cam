@@ -215,35 +215,43 @@ class MediaStoreRepository(private val context: Context) {
         characteristics: CameraCharacteristics,
         captureResult: CaptureResult,
         rawImage: Image,
-        orientationDeg: Int
+        orientationDeg: Int,
+        thumbnail: android.graphics.Bitmap? = null
     ): Pair<Uri, String>? {
         val fileName = String.format(Locale.US, "FRAME_%06d.dng", frameIndex)
         val resolver = context.contentResolver
 
+        // Store CinemaDNG sequences under Documents/Optic600_RAW/<clip>/ via MediaStore.Files
+        // so every frame is a true 16-bit .dng RAW file accessible to File Manager & DaVinci Resolve,
+        // WITHOUT cluttering DCIM/Gallery as hundreds of separate still pictures.
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val values = ContentValues().apply {
-                put(MediaStore.Images.Media.DISPLAY_NAME, fileName)
-                put(MediaStore.Images.Media.MIME_TYPE, "image/x-adobe-dng")
+                put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
+                put(MediaStore.MediaColumns.MIME_TYPE, "image/x-adobe-dng")
                 put(
-                    MediaStore.Images.Media.RELATIVE_PATH,
-                    "${Environment.DIRECTORY_DCIM}/Optic600/$sequenceFolderName"
+                    MediaStore.MediaColumns.RELATIVE_PATH,
+                    "${Environment.DIRECTORY_DOCUMENTS}/Optic600_RAW/$sequenceFolderName"
                 )
-                put(MediaStore.Images.Media.IS_PENDING, 1)
+                put(MediaStore.MediaColumns.IS_PENDING, 1)
             }
-            val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+            val collection = MediaStore.Files.getContentUri("external")
+            val uri = resolver.insert(collection, values)
                 ?: return null
             try {
                 resolver.openOutputStream(uri)?.use { out ->
                     val dngCreator = DngCreator(characteristics, captureResult)
                     try {
                         dngCreator.setOrientation(exifOrientationFromDegrees(orientationDeg))
+                        if (thumbnail != null && !thumbnail.isRecycled) {
+                            runCatching { dngCreator.setThumbnail(thumbnail) }
+                        }
                         dngCreator.writeImage(out, rawImage)
                     } finally {
                         dngCreator.close()
                     }
                 }
                 values.clear()
-                values.put(MediaStore.Images.Media.IS_PENDING, 0)
+                values.put(MediaStore.MediaColumns.IS_PENDING, 0)
                 resolver.update(uri, values, null, null)
                 uri to fileName
             } catch (_: Exception) {
@@ -252,8 +260,8 @@ class MediaStoreRepository(private val context: Context) {
             }
         } else {
             val dir = File(
-                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DCIM),
-                "Optic600/$sequenceFolderName"
+                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOCUMENTS),
+                "Optic600_RAW/$sequenceFolderName"
             )
             if (!dir.exists()) dir.mkdirs()
             val file = File(dir, fileName)
@@ -262,23 +270,99 @@ class MediaStoreRepository(private val context: Context) {
                     val dngCreator = DngCreator(characteristics, captureResult)
                     try {
                         dngCreator.setOrientation(exifOrientationFromDegrees(orientationDeg))
+                        if (thumbnail != null && !thumbnail.isRecycled) {
+                            runCatching { dngCreator.setThumbnail(thumbnail) }
+                        }
                         dngCreator.writeImage(out, rawImage)
                     } finally {
                         dngCreator.close()
                     }
                 }
-                val values = ContentValues().apply {
-                    put(MediaStore.Images.Media.DISPLAY_NAME, fileName)
-                    put(MediaStore.Images.Media.MIME_TYPE, "image/x-adobe-dng")
-                    @Suppress("DEPRECATION")
-                    put(MediaStore.Images.Media.DATA, file.absolutePath)
-                }
-                val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
-                    ?: Uri.fromFile(file)
-                uri to fileName
+                Uri.fromFile(file) to fileName
             } catch (_: Exception) {
                 null
             }
+        }
+    }
+
+    fun saveRawVideoMetadataFile(
+        sequenceFolderName: String,
+        jsonContent: String
+    ): Uri? {
+        val fileName = "clip_meta.json"
+        val resolver = context.contentResolver
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val values = ContentValues().apply {
+                put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
+                put(MediaStore.MediaColumns.MIME_TYPE, "application/json")
+                put(
+                    MediaStore.MediaColumns.RELATIVE_PATH,
+                    "${Environment.DIRECTORY_DOCUMENTS}/Optic600_RAW/$sequenceFolderName"
+                )
+                put(MediaStore.MediaColumns.IS_PENDING, 1)
+            }
+            val collection = MediaStore.Files.getContentUri("external")
+            val uri = resolver.insert(collection, values) ?: return null
+            try {
+                resolver.openOutputStream(uri)?.use { out ->
+                    out.write(jsonContent.toByteArray(Charsets.UTF_8))
+                }
+                values.clear()
+                values.put(MediaStore.MediaColumns.IS_PENDING, 0)
+                resolver.update(uri, values, null, null)
+                uri
+            } catch (_: Exception) {
+                runCatching { resolver.delete(uri, null, null) }
+                null
+            }
+        } else {
+            val dir = File(
+                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOCUMENTS),
+                "Optic600_RAW/$sequenceFolderName"
+            )
+            if (!dir.exists()) dir.mkdirs()
+            val file = File(dir, fileName)
+            try {
+                file.writeText(jsonContent, Charsets.UTF_8)
+                Uri.fromFile(file)
+            } catch (_: Exception) {
+                null
+            }
+        }
+    }
+
+    fun createRawAudioWavTarget(sequenceFolderName: String): VideoOutputTarget? {
+        val fileName = "AUDIO.wav"
+        val resolver = context.contentResolver
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val values = ContentValues().apply {
+                put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
+                put(MediaStore.MediaColumns.MIME_TYPE, "audio/wav")
+                put(
+                    MediaStore.MediaColumns.RELATIVE_PATH,
+                    "${Environment.DIRECTORY_DOCUMENTS}/Optic600_RAW/$sequenceFolderName"
+                )
+                put(MediaStore.MediaColumns.IS_PENDING, 1)
+            }
+            val collection = MediaStore.Files.getContentUri("external")
+            val uri = resolver.insert(collection, values) ?: return null
+            val pfd = resolver.openFileDescriptor(uri, "rw") ?: run {
+                resolver.delete(uri, null, null)
+                return null
+            }
+            VideoOutputTarget(uri = uri, fileName = fileName, fileDescriptor = pfd)
+        } else {
+            val dir = File(
+                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOCUMENTS),
+                "Optic600_RAW/$sequenceFolderName"
+            )
+            if (!dir.exists()) dir.mkdirs()
+            val file = File(dir, fileName)
+            val pfd = ParcelFileDescriptor.open(
+                file,
+                ParcelFileDescriptor.MODE_CREATE or ParcelFileDescriptor.MODE_READ_WRITE
+            )
+            VideoOutputTarget(uri = Uri.fromFile(file), fileName = fileName, fileDescriptor = pfd)
         }
     }
 

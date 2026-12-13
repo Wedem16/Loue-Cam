@@ -5,7 +5,12 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Matrix
 import android.graphics.SurfaceTexture
+import android.hardware.camera2.CameraCaptureSession
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CaptureRequest
+import android.hardware.camera2.CaptureResult
+import android.hardware.camera2.TotalCaptureResult
 import android.media.MediaActionSound
 import android.os.Handler
 import android.os.Looper
@@ -99,6 +104,8 @@ class CameraXCaptureEngine(
 
     @Volatile private var isBound: Boolean = false
     @Volatile private var lastHistogramMs: Long = 0L
+    @Volatile private var lastFacePushMs: Long = 0L
+    @Volatile private var hadFacesLastFrame: Boolean = false
     private var bindGeneration: Long = 0L
 
     init {
@@ -239,6 +246,12 @@ class CameraXCaptureEngine(
                 .setResolutionSelector(previewSelector)
                 .setTargetRotation(displayRotation)
 
+            val activeArrayRect = runCatching {
+                val cm = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+                cm.getCameraCharacteristics(cameraInfo.cameraId)
+                    .get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
+            }.getOrNull()
+
             Camera2Interop.Extender(previewBuilder).apply {
                 setCaptureRequestOption(
                     CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
@@ -256,6 +269,42 @@ class CameraXCaptureEngine(
                         CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_OFF
                     }
                 )
+                val faceMode = when {
+                    !settingsState.faceDetectionEnabled || !cameraInfo.supportsFaceDetection ->
+                        CaptureRequest.STATISTICS_FACE_DETECT_MODE_OFF
+                    cameraInfo.availableFaceDetectModes.contains(CaptureRequest.STATISTICS_FACE_DETECT_MODE_SIMPLE) ->
+                        CaptureRequest.STATISTICS_FACE_DETECT_MODE_SIMPLE
+                    cameraInfo.availableFaceDetectModes.contains(CaptureRequest.STATISTICS_FACE_DETECT_MODE_FULL) ->
+                        CaptureRequest.STATISTICS_FACE_DETECT_MODE_FULL
+                    else -> CaptureRequest.STATISTICS_FACE_DETECT_MODE_OFF
+                }
+                setCaptureRequestOption(CaptureRequest.STATISTICS_FACE_DETECT_MODE, faceMode)
+                if (faceMode != CaptureRequest.STATISTICS_FACE_DETECT_MODE_OFF) {
+                    setSessionCaptureCallback(object : CameraCaptureSession.CaptureCallback() {
+                        override fun onCaptureCompleted(
+                            session: CameraCaptureSession,
+                            request: CaptureRequest,
+                            result: TotalCaptureResult
+                        ) {
+                            if (!settingsState.faceDetectionEnabled) return
+                            val now = SystemClock.elapsedRealtime()
+                            if (now - lastFacePushMs < 110L) return
+                            lastFacePushMs = now
+                            val mapped = mapCamera2FacesToNormalized(
+                                faces = result.get(CaptureResult.STATISTICS_FACES),
+                                activeArray = activeArrayRect,
+                                cropRegion = result.get(CaptureResult.SCALER_CROP_REGION),
+                                sensorOrientationDeg = cameraInfo.sensorOrientationDeg,
+                                displayRotation = displayRotation,
+                                isFrontCamera = cameraInfo.facing == LensFacing.FRONT
+                            )
+                            if (mapped.isNotEmpty() || hadFacesLastFrame) {
+                                hadFacesLastFrame = mapped.isNotEmpty()
+                                callbacks.onFacesDetected(mapped)
+                            }
+                        }
+                    })
+                }
             }
 
             val preview = previewBuilder.build()
@@ -400,7 +449,7 @@ class CameraXCaptureEngine(
         cam.cameraControl.startFocusAndMetering(action)
     }
 
-    fun captureStillPhoto() {
+    fun captureStillPhoto(autoLevelRollDeg: Float = 0f) {
         val capture = imageCaptureUseCase ?: run {
             callbacks.onError("CameraX capture session not ready")
             return
@@ -461,7 +510,8 @@ class CameraXCaptureEngine(
                                 portraitBokeh = snapshotMode == CameraMode.PORTRAIT,
                                 useGpuAcceleration = snapshotSettings.gpuAccelerationEnabled,
                                 applyRealisticHdrRollOff = snapshotHdr && snapshotSettings.realisticHdrFusion,
-                                rotationDegrees = rotationDeg
+                                rotationDegrees = rotationDeg,
+                                autoLevelRollDeg = if (snapshotSettings.autoLevelEnabled) autoLevelRollDeg else 0f
                             )
 
                             val resolvedFmt = if (effectiveFmt == PhotoFormatOption.HEIC_HIGH_EFFICIENCY) {
@@ -639,7 +689,7 @@ class CameraXCaptureEngine(
 
     private fun mapFlashMode(mode: FlashMode): Int = when (mode) {
         FlashMode.OFF, FlashMode.TORCH -> ImageCapture.FLASH_MODE_OFF
-        FlashMode.AUTO -> ImageCapture.FLASH_MODE_AUTO
+        FlashMode.AUTO, FlashMode.RED_EYE -> ImageCapture.FLASH_MODE_AUTO
         FlashMode.ON -> ImageCapture.FLASH_MODE_ON
     }
 

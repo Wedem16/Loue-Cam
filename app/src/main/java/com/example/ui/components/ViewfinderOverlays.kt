@@ -12,6 +12,7 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.camera.model.DetectedFaceBox
 import com.example.camera.model.FocusReticleState
 import com.example.camera.model.GridOverlayType
 import com.example.camera.model.TelemetryState
@@ -29,11 +30,14 @@ fun ViewfinderOverlays(
     eisCropMarginPercent: Int,
     telemetryFlow: StateFlow<TelemetryState>,
     focusReticle: FocusReticleState,
+    detectedFacesFlow: StateFlow<List<DetectedFaceBox>>? = null,
+    showFaceBoxes: Boolean = false,
     modifier: Modifier = Modifier
 ) {
-    // Collect into State WITHOUT delegating (`by`) so reading `telemetryState.value` inside
+    // Collect into State WITHOUT delegating (`by`) so reading `.value` inside
     // Canvas only triggers lightweight draw invalidation — NEVER recomposition!
     val telemetryState = telemetryFlow.collectAsStateWithLifecycle()
+    val facesState = detectedFacesFlow?.collectAsStateWithLifecycle()
 
     Box(modifier = modifier.fillMaxSize()) {
         Canvas(modifier = Modifier.fillMaxSize()) {
@@ -87,6 +91,37 @@ fun ViewfinderOverlays(
                 drawLine(frameColor, Offset(left, bottom), Offset(left, bottom - cornerLen), strokeWidth = stroke)
                 drawLine(frameColor, Offset(right, bottom), Offset(right - cornerLen, bottom), strokeWidth = stroke)
                 drawLine(frameColor, Offset(right, bottom), Offset(right, bottom - cornerLen), strokeWidth = stroke)
+            }
+
+            // Hardware Face Detection Corner Brackets (live Camera2 STATISTICS_FACES)
+            if (showFaceBoxes && facesState != null) {
+                val faces = facesState.value
+                val faceStroke = 2.dp.toPx()
+                val faceColor = StudioAmber.copy(alpha = 0.92f)
+                faces.forEach { face ->
+                    val fl = face.left * w
+                    val ft = face.top * h
+                    val fr = face.right * w
+                    val fb = face.bottom * h
+                    val bw = fr - fl
+                    val bh = fb - ft
+                    if (bw > 8f && bh > 8f) {
+                        val cl = (minOf(bw, bh) * 0.22f).coerceIn(8.dp.toPx(), 24.dp.toPx())
+                        drawRect(
+                            color = StudioAmber.copy(alpha = 0.06f),
+                            topLeft = Offset(fl, ft),
+                            size = Size(bw, bh)
+                        )
+                        drawLine(faceColor, Offset(fl, ft), Offset(fl + cl, ft), strokeWidth = faceStroke, cap = StrokeCap.Round)
+                        drawLine(faceColor, Offset(fl, ft), Offset(fl, ft + cl), strokeWidth = faceStroke, cap = StrokeCap.Round)
+                        drawLine(faceColor, Offset(fr, ft), Offset(fr - cl, ft), strokeWidth = faceStroke, cap = StrokeCap.Round)
+                        drawLine(faceColor, Offset(fr, ft), Offset(fr, ft + cl), strokeWidth = faceStroke, cap = StrokeCap.Round)
+                        drawLine(faceColor, Offset(fl, fb), Offset(fl + cl, fb), strokeWidth = faceStroke, cap = StrokeCap.Round)
+                        drawLine(faceColor, Offset(fl, fb), Offset(fl, fb - cl), strokeWidth = faceStroke, cap = StrokeCap.Round)
+                        drawLine(faceColor, Offset(fr, fb), Offset(fr - cl, fb), strokeWidth = faceStroke, cap = StrokeCap.Round)
+                        drawLine(faceColor, Offset(fr, fb), Offset(fr, fb - cl), strokeWidth = faceStroke, cap = StrokeCap.Round)
+                    }
+                }
             }
 
             // Center Spirit Level matching Screenshot 2/7/8
