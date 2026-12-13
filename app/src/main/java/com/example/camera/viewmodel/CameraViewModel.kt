@@ -73,6 +73,12 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
     val telemetryFlow: StateFlow<TelemetryState> = sensorTelemetry.telemetry
 
+    private val _recordingElapsedSecFlow = MutableStateFlow(0L)
+    val recordingElapsedSecFlow: StateFlow<Long> = _recordingElapsedSecFlow.asStateFlow()
+
+    private val _liveVideoTelemetryFlow = MutableStateFlow(VideoCaptureTelemetry())
+    val liveVideoTelemetryFlow: StateFlow<VideoCaptureTelemetry> = _liveVideoTelemetryFlow.asStateFlow()
+
     private val _previewAspectRatio = MutableStateFlow(3f / 4f)
     val previewAspectRatio: StateFlow<Float> = _previewAspectRatio.asStateFlow()
 
@@ -177,11 +183,13 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         }
 
         override fun onRecordingStateChanged(recording: Boolean) {
+            sensorTelemetry.isRecordingVideo = recording
             if (recording) {
                 // Immediately cancel any background on-device photo AI job so video encoder gets full CPU/NPU headroom
                 autoEnhanceJob?.cancel()
                 autoEnhanceJob = null
             }
+            _recordingElapsedSecFlow.value = 0L
             _uiState.update {
                 it.copy(
                     isRecording = recording,
@@ -193,16 +201,14 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             recordingTimerJob?.cancel()
             if (recording) {
                 recordingTimerJob = viewModelScope.launch {
-                    val startMs = System.currentTimeMillis()
+                    val startMs = android.os.SystemClock.elapsedRealtime()
                     while (true) {
-                        delay(250)
-                        val elapsed = System.currentTimeMillis() - startMs
-                        val shouldDim = _uiState.value.settings.screenOffRecording && elapsed >= 120_000L
-                        _uiState.update {
-                            it.copy(
-                                recordingElapsedMs = elapsed,
-                                isScreenDimmedForRecording = shouldDim
-                            )
+                        delay(1000L)
+                        val elapsedMs = android.os.SystemClock.elapsedRealtime() - startMs
+                        _recordingElapsedSecFlow.value = elapsedMs / 1000L
+                        val shouldDim = _uiState.value.settings.screenOffRecording && elapsedMs >= 120_000L
+                        if (shouldDim && !_uiState.value.isScreenDimmedForRecording) {
+                            _uiState.update { it.copy(isScreenDimmedForRecording = true) }
                         }
                     }
                 }
@@ -210,7 +216,12 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         }
 
         override fun onVideoTelemetryUpdated(telemetry: VideoCaptureTelemetry) {
-            _uiState.update { it.copy(liveVideoTelemetry = telemetry) }
+            _liveVideoTelemetryFlow.value = telemetry
+            // Only mutate monolithic _uiState when NOT actively recording so 500ms telemetry ticks
+            // never trigger full-screen CameraScreen recompositions during capture!
+            if (!_uiState.value.isRecording) {
+                _uiState.update { it.copy(liveVideoTelemetry = telemetry) }
+            }
         }
 
         override fun onError(message: String) {
@@ -965,13 +976,9 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     fun setVideoFormat(format: VideoFormatOption) {
         val cam = _uiState.value.activeCamera
         when {
-            format.isRawVideo && cam?.supportsRawVideo == true -> {
-                val rawSz = cam.rawVideoSize ?: cam.supportedRawSizes.firstOrNull()
-                val szStr = if (rawSz != null) "${rawSz.width}×${rawSz.height}" else "Bayer"
-                postTransientStatus("RAW Video (CinemaDNG 16-bit · $szStr · max ${cam.maxRawVideoFps}fps)")
-            }
             format.isRawVideo -> {
-                postTransientStatus("RAW sensor unavailable on lens — 10-bit All-I RAW-grade fallback active")
+                val depthLabel = if (cam?.supportsTenBitHdrVideo == true) "10-bit Flat ISP" else "High-Bitrate Flat ISP"
+                postTransientStatus("RAW Video ($depthLabel · Playable MP4)")
             }
             format.isHdr10Bit && cam?.supportsTenBitHdrVideo == false -> {
                 postTransientStatus("${format.shortLabel} selected (10-bit HEVC fallback if hardware lacks 10-bit camera pipeline)")

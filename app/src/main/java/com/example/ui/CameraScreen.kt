@@ -194,15 +194,17 @@ fun CameraScreen(
         }
     }
 
-    DisposableEffect(uiState.settings.sustainedPerformanceEnabled, context) {
+    DisposableEffect(uiState.settings.sustainedPerformanceEnabled, uiState.isRecording, context) {
         val activity = context as? Activity
         val powerManager = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
+        // Never throttle CPU/GPU clocks with sustainedPerformanceMode during active video recording
+        val enableSustained = uiState.settings.sustainedPerformanceEnabled && !uiState.isRecording
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N &&
             activity != null &&
             powerManager?.isSustainedPerformanceModeSupported == true
         ) {
             runCatching {
-                activity.window.setSustainedPerformanceMode(uiState.settings.sustainedPerformanceEnabled)
+                activity.window.setSustainedPerformanceMode(enableSustained)
             }
         }
         onDispose {
@@ -525,7 +527,9 @@ private fun CameraViewfinderArea(
     var textureViewRef by remember { mutableStateOf<TextureView?>(null) }
 
     var lastAppliedTransformKey by remember { mutableStateOf("") }
-    val liveTelemetry by viewModel.telemetryFlow.collectAsStateWithLifecycle()
+    // Collect WITHOUT `by` delegation so reading `telemetryState.value` strictly inside
+    // graphicsLayer {} NEVER triggers CameraViewfinderArea recomposition!
+    val telemetryState = viewModel.telemetryFlow.collectAsStateWithLifecycle()
 
     LaunchedEffect(
         uiState.activeMode,
@@ -628,7 +632,12 @@ private fun CameraViewfinderArea(
         } else {
             1f
         }
-        val eisScale = if (uiState.settings.eisEnabled && uiState.zoomRatio >= 0.95f) {
+        // Only apply preview software-EIS crop/transform when Horizon Lock is active (or in Photo mode);
+        // during standard Video recording, hardware OIS/EIS stabilizes cleanly with zero GPU transform overhead!
+        val applySoftwarePreviewEis = uiState.settings.eisEnabled &&
+            uiState.zoomRatio >= 0.95f &&
+            (!isVideo || uiState.settings.horizonLockEnabled)
+        val eisScale = if (applySoftwarePreviewEis) {
             1f + (uiState.settings.eisCropMarginPercent / 100f) * 0.65f
         } else {
             1f
@@ -744,12 +753,18 @@ private fun CameraViewfinderArea(
                     modifier = Modifier
                         .fillMaxSize()
                         .graphicsLayer {
-                            val t = liveTelemetry
                             scaleX = previewScale
                             scaleY = previewScale
-                            translationX = t.eisOffsetX * size.width
-                            translationY = t.eisOffsetY * size.height
-                            rotationZ = t.horizonCompensationDeg
+                            if (applySoftwarePreviewEis) {
+                                val t = telemetryState.value
+                                translationX = t.eisOffsetX * size.width
+                                translationY = t.eisOffsetY * size.height
+                                rotationZ = t.horizonCompensationDeg
+                            } else {
+                                translationX = 0f
+                                translationY = 0f
+                                rotationZ = 0f
+                            }
                             renderEffect = liveFilterEffect
                         }
                         .testTag("camera_texture_view")
@@ -779,42 +794,20 @@ private fun CameraViewfinderArea(
                         isEisActive = uiState.settings.eisEnabled,
                         isHorizonLockActive = uiState.settings.horizonLockEnabled,
                         eisCropMarginPercent = uiState.settings.eisCropMarginPercent,
-                        telemetry = liveTelemetry,
+                        telemetryFlow = viewModel.telemetryFlow,
                         focusReticle = uiState.focusReticle
                     )
                 }
 
-                // Compact Live Video Resolution, Actual Frame Rate & Drop Rate HUD during active recording
+                // Isolated Live Video Telemetry HUD — collects liveVideoTelemetryFlow directly so 500ms updates
+                // NEVER recompose CameraScreen or CameraViewfinderArea!
                 if (uiState.isRecording) {
-                    val vt = uiState.liveVideoTelemetry
-                    val resTxt = vt.actualResolutionLabel(uiState.settings.videoResolution.shortLabel)
-                    val fpsTxt = if (vt.measuredFps >= 1f) {
-                        String.format(java.util.Locale.US, "%.1f fps", vt.measuredFps.coerceAtMost(vt.requestedFps.toFloat()))
-                    } else {
-                        "${vt.actualDisplayFps(isRecording = true)} fps"
-                    }
-                    val dropTxt = String.format(java.util.Locale.US, "%.1f%% drop", vt.droppedPercent)
-                    val modeTxt = when {
-                        vt.isRawVideo -> "RAW DNG (${vt.rawFramesWritten}f)"
-                        vt.isHardwareAccelerated -> "HW"
-                        else -> "SW"
-                    }
-                    Text(
-                        text = "$resTxt · $fpsTxt · $dropTxt · $modeTxt · ${vt.thermalStatusLabel}",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = CrispOffWhite,
+                    VideoLiveTelemetryBadge(
+                        telemetryFlow = viewModel.liveVideoTelemetryFlow,
+                        fallbackResShortLabel = uiState.settings.videoResolution.shortLabel,
                         modifier = Modifier
                             .align(Alignment.BottomStart)
                             .padding(10.dp)
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(Color(0xA6000000))
-                            .border(
-                                1.dp,
-                                if (vt.isRawVideo) TelemetryEmerald.copy(alpha = 0.7f) else StudioAmber.copy(alpha = 0.55f),
-                                RoundedCornerShape(8.dp)
-                            )
-                            .padding(horizontal = 8.dp, vertical = 4.dp)
-                            .testTag("video_live_fps_badge")
                     )
                 }
             }
@@ -876,57 +869,45 @@ private fun CameraViewfinderArea(
             )
         }
 
-        // Floating REC / BURST / PANORAMA status pill (overlay prevents bottom deck resize flicker)
+        // Floating REC / BURST / PANORAMA status pill (isolated from parent recomposition)
         if (uiState.isRecording || uiState.burstCount > 0 || uiState.panoramaFrameCount > 0) {
             val pillTopPad = if (uiState.activeMode == CameraMode.PRO) 60.dp else 12.dp
-            Row(
-                modifier = Modifier
-                    .align(Alignment.TopCenter)
-                    .padding(top = pillTopPad)
-                    .clip(RoundedCornerShape(14.dp))
-                    .background(Color(0xC0141418))
-                    .border(
-                        1.dp,
-                        if (uiState.isRecording) RecordCrimson.copy(alpha = 0.85f) else StudioAmber.copy(alpha = 0.75f),
-                        RoundedCornerShape(14.dp)
-                    )
-                    .padding(horizontal = 12.dp, vertical = 5.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(7.dp)
-            ) {
-                if (uiState.isRecording) {
-                    val totalSec = uiState.recordingElapsedMs / 1000L
-                    val timeStr = String.format(java.util.Locale.US, "%02d:%02d", totalSec / 60L, totalSec % 60L)
-                    val vt = uiState.liveVideoTelemetry
-                    val actualRes = if (vt.isRawVideo) "RAW DNG" else vt.actualResolutionLabel(uiState.settings.videoResolution.shortLabel)
-                    val actualFps = vt.actualDisplayFps(isRecording = true)
-                    Box(
-                        modifier = Modifier
-                            .size(8.dp)
-                            .clip(CircleShape)
-                            .background(RecordCrimson)
-                    )
-                    Text(
-                        text = "REC $timeStr · $actualRes · ${actualFps}fps",
-                        style = MaterialTheme.typography.labelLarge,
-                        color = CrispOffWhite,
-                        fontWeight = FontWeight.SemiBold,
-                        modifier = Modifier.testTag("rec_timer_label")
-                    )
-                } else if (uiState.burstCount > 0) {
-                    Text(
-                        text = "BURST ×${uiState.burstCount}",
-                        style = MaterialTheme.typography.labelLarge,
-                        color = StudioAmber,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                } else {
-                    Text(
-                        text = "PANORAMA ${uiState.panoramaFrameCount}/4",
-                        style = MaterialTheme.typography.labelLarge,
-                        color = StudioAmber,
-                        fontWeight = FontWeight.SemiBold
-                    )
+            if (uiState.isRecording) {
+                RecordingTimerStatusPill(
+                    elapsedSecFlow = viewModel.recordingElapsedSecFlow,
+                    telemetryFlow = viewModel.liveVideoTelemetryFlow,
+                    fallbackResShortLabel = uiState.settings.videoResolution.shortLabel,
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .padding(top = pillTopPad)
+                )
+            } else {
+                Row(
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .padding(top = pillTopPad)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(Color(0xC0141418))
+                        .border(1.dp, StudioAmber.copy(alpha = 0.75f), RoundedCornerShape(14.dp))
+                        .padding(horizontal = 12.dp, vertical = 5.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(7.dp)
+                ) {
+                    if (uiState.burstCount > 0) {
+                        Text(
+                            text = "BURST ×${uiState.burstCount}",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = StudioAmber,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    } else {
+                        Text(
+                            text = "PANORAMA ${uiState.panoramaFrameCount}/4",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = StudioAmber,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
                 }
             }
         }
@@ -1054,6 +1035,80 @@ private fun CameraViewfinderArea(
             )
         }
     }
+}
+
+@Composable
+private fun RecordingTimerStatusPill(
+    elapsedSecFlow: kotlinx.coroutines.flow.StateFlow<Long>,
+    telemetryFlow: kotlinx.coroutines.flow.StateFlow<com.example.camera.model.VideoCaptureTelemetry>,
+    fallbackResShortLabel: String,
+    modifier: Modifier = Modifier
+) {
+    val totalSec by elapsedSecFlow.collectAsStateWithLifecycle()
+    val vt by telemetryFlow.collectAsStateWithLifecycle()
+    val timeStr = String.format(java.util.Locale.US, "%02d:%02d", totalSec / 60L, totalSec % 60L)
+    val resLabel = vt.actualResolutionLabel(fallbackResShortLabel)
+    val rawTag = if (vt.isRawVideo) "RAW · " else ""
+    val actualFps = vt.actualDisplayFps(isRecording = true)
+    Row(
+        modifier = modifier
+            .clip(RoundedCornerShape(14.dp))
+            .background(Color(0xC0141418))
+            .border(1.dp, RecordCrimson.copy(alpha = 0.85f), RoundedCornerShape(14.dp))
+            .padding(horizontal = 12.dp, vertical = 5.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(7.dp)
+    ) {
+        Box(
+            modifier = Modifier
+                .size(8.dp)
+                .clip(CircleShape)
+                .background(RecordCrimson)
+        )
+        Text(
+            text = "REC $timeStr · $rawTag$resLabel · ${actualFps}fps",
+            style = MaterialTheme.typography.labelLarge,
+            color = CrispOffWhite,
+            fontWeight = FontWeight.SemiBold,
+            modifier = Modifier.testTag("rec_timer_label")
+        )
+    }
+}
+
+@Composable
+private fun VideoLiveTelemetryBadge(
+    telemetryFlow: kotlinx.coroutines.flow.StateFlow<com.example.camera.model.VideoCaptureTelemetry>,
+    fallbackResShortLabel: String,
+    modifier: Modifier = Modifier
+) {
+    val vt by telemetryFlow.collectAsStateWithLifecycle()
+    val resTxt = vt.actualResolutionLabel(fallbackResShortLabel)
+    val fpsTxt = if (vt.measuredFps >= 1f) {
+        String.format(java.util.Locale.US, "%.1f fps", vt.measuredFps.coerceAtMost(vt.requestedFps.toFloat()))
+    } else {
+        "${vt.actualDisplayFps(isRecording = true)} fps"
+    }
+    val dropTxt = String.format(java.util.Locale.US, "%.1f%% drop", vt.droppedPercent)
+    val modeTxt = when {
+        vt.isRawVideo -> vt.activeFormatLabel.ifBlank { "RAW" }
+        vt.isHardwareAccelerated -> "HW"
+        else -> "SW"
+    }
+    Text(
+        text = "$resTxt · $fpsTxt · $dropTxt · $modeTxt · ${vt.thermalStatusLabel}",
+        style = MaterialTheme.typography.labelSmall,
+        color = CrispOffWhite,
+        modifier = modifier
+            .clip(RoundedCornerShape(8.dp))
+            .background(Color(0xA6000000))
+            .border(
+                1.dp,
+                if (vt.isRawVideo) TelemetryEmerald.copy(alpha = 0.7f) else StudioAmber.copy(alpha = 0.55f),
+                RoundedCornerShape(8.dp)
+            )
+            .padding(horizontal = 8.dp, vertical = 4.dp)
+            .testTag("video_live_fps_badge")
+    )
 }
 
 @Composable

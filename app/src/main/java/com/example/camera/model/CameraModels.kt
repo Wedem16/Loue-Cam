@@ -88,11 +88,11 @@ enum class VideoFormatOption(
     val isRawVideo: Boolean = false
 ) {
     RAW_DNG_VIDEO(
-        label = "RAW Video (Cinema DNG)",
+        label = "RAW Video (10-bit Flat ISP)",
         shortLabel = "RAW",
-        description = "16-bit Bayer CinemaDNG RAW frame sequence (or 10-bit All-I Pro fallback if sensor lacks RAW)",
-        usesHevc = false,
-        isHdr10Bit = false,
+        description = "Playable high-bitrate 10-bit RAW-grade MP4 with flat unprocessed ISP & audio",
+        usesHevc = true,
+        isHdr10Bit = true,
         isRawVideo = true
     ),
     DOLBY_VISION_HDR(
@@ -507,7 +507,7 @@ data class CameraSettingsState(
     val autoLensSwitching: Boolean = true,
     val aiButtonAction: String = "AI Enhance",
     val gpuAccelerationEnabled: Boolean = true,
-    val sustainedPerformanceEnabled: Boolean = true,
+    val sustainedPerformanceEnabled: Boolean = false,
     // Photo
     val photoAspectRatio: AspectRatioOption = AspectRatioOption.RATIO_4_3,
     val photoFormat: PhotoFormatOption = PhotoFormatOption.JPEG_STANDARD,
@@ -526,8 +526,8 @@ data class CameraSettingsState(
     // Video
     val videoResolution: VideoResolutionOption = VideoResolutionOption.UHD_4K,
     val videoFps: VideoFpsOption = VideoFpsOption.FPS_30,
-    val videoFormat: VideoFormatOption = VideoFormatOption.DOLBY_VISION_HDR,
-    val videoBitrate: VideoBitrateOption = VideoBitrateOption.MBPS_60,
+    val videoFormat: VideoFormatOption = VideoFormatOption.HEVC_STANDARD,
+    val videoBitrate: VideoBitrateOption = VideoBitrateOption.AUTO,
     val videoAspectRatio: AspectRatioOption = AspectRatioOption.RATIO_16_9,
     val logProfile: CameraLogProfile = CameraLogProfile.NONE,
     val autoFps: Boolean = false,

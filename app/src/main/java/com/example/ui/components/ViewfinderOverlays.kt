@@ -11,12 +11,14 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.camera.model.FocusReticleState
 import com.example.camera.model.GridOverlayType
 import com.example.camera.model.TelemetryState
 import com.example.ui.theme.CrispOffWhite
 import com.example.ui.theme.StudioAmber
 import com.example.ui.theme.TelemetryEmerald
+import kotlinx.coroutines.flow.StateFlow
 
 @Composable
 fun ViewfinderOverlays(
@@ -25,10 +27,14 @@ fun ViewfinderOverlays(
     isEisActive: Boolean,
     isHorizonLockActive: Boolean,
     eisCropMarginPercent: Int,
-    telemetry: TelemetryState,
+    telemetryFlow: StateFlow<TelemetryState>,
     focusReticle: FocusReticleState,
     modifier: Modifier = Modifier
 ) {
+    // Collect into State WITHOUT delegating (`by`) so reading `telemetryState.value` inside
+    // Canvas only triggers lightweight draw invalidation — NEVER recomposition!
+    val telemetryState = telemetryFlow.collectAsStateWithLifecycle()
+
     Box(modifier = modifier.fillMaxSize()) {
         Canvas(modifier = Modifier.fillMaxSize()) {
             val w = size.width
@@ -85,6 +91,7 @@ fun ViewfinderOverlays(
 
             // Center Spirit Level matching Screenshot 2/7/8
             if (showLevelOverlay) {
+                val telemetry = telemetryState.value
                 val cx = w / 2f
                 val cy = h / 2f
                 val levelColor = if (telemetry.isLevelAligned) TelemetryEmerald else CrispOffWhite.copy(alpha = 0.72f)

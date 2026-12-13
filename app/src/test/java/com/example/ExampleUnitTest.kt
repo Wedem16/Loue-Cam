@@ -404,7 +404,7 @@ class ExampleUnitTest {
     assertEquals(thirtySecNs, proLong.shutterTimeNs)
     val settings = com.example.camera.model.CameraSettingsState()
     assertTrue(settings.gpuAccelerationEnabled)
-    assertTrue(settings.sustainedPerformanceEnabled)
+    assertFalse(settings.sustainedPerformanceEnabled)
     assertTrue(settings.realisticHdrFusion)
     assertEquals(com.example.camera.model.NightSkyDenoiseMode.AUTO, settings.nightSkyDenoiseMode)
     assertEquals(3, com.example.camera.model.NightSkyDenoiseMode.entries.size)

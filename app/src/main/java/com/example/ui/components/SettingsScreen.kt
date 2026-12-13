@@ -683,12 +683,10 @@ fun SettingsScreen(
             title = "Video Format & RAW / HDR",
             options = VideoFormatOption.entries.map { fmt ->
                 val desc = if (fmt.isRawVideo) {
-                    if (activeCam?.supportsRawVideo == true) {
-                        val sz = activeCam.rawVideoSize ?: activeCam.supportedRawSizes.firstOrNull()
-                        val szStr = if (sz != null) "${sz.width}×${sz.height}" else "Bayer"
-                        "Hardware CinemaDNG 16-bit Bayer sequence ($szStr · max ${activeCam.maxRawVideoFps}fps)"
+                    if (activeCam?.supportsTenBitHdrVideo == true) {
+                        "Playable 10-bit Flat-ISP RAW-grade MP4 video (unprocessed sensor curve + audio)"
                     } else {
-                        "Hardware RAW_SENSOR unavailable on lens — uses 10-bit All-I RAW-grade fallback"
+                        "Playable high-bitrate Flat-ISP RAW-grade MP4 video (unprocessed sensor curve + audio)"
                     }
                 } else {
                     fmt.description

@@ -206,8 +206,8 @@ object VideoEncoderAdvisor {
 
         val rawBitrate = when {
             isAllIntraRawFallback -> {
-                val allIBase = if (chosenSize.width >= 3840) 140_000_000 else 75_000_000
-                if (desiredBitrate.bps > allIBase) desiredBitrate.bps else allIBase
+                val rawProBase = if (chosenSize.width >= 3840) 100_000_000 else 55_000_000
+                if (desiredBitrate.bps > rawProBase) desiredBitrate.bps else rawProBase
             }
             desiredBitrate.bps > 0 -> desiredBitrate.bps
             else -> recommendedBitrateBps(chosenSize.width, chosenSize.height, chosenFps, resolvedMime)
@@ -405,10 +405,18 @@ object VideoEncoderAdvisor {
             ?: sizes.last()
     }
 
+    @Volatile private var cachedThermalLabel: String = "Nominal"
+    @Volatile private var lastThermalCheckMs: Long = 0L
+
     fun currentThermalStatusLabel(context: Context): String {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return "Nominal"
-        val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return "Nominal"
-        return when (pm.currentThermalStatus) {
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (now - lastThermalCheckMs < 5000L && lastThermalCheckMs > 0L) {
+            return cachedThermalLabel
+        }
+        lastThermalCheckMs = now
+        val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return cachedThermalLabel
+        cachedThermalLabel = when (pm.currentThermalStatus) {
             PowerManager.THERMAL_STATUS_NONE -> "Optimal"
             PowerManager.THERMAL_STATUS_LIGHT -> "Warm (Light)"
             PowerManager.THERMAL_STATUS_MODERATE -> "Moderate Load"
@@ -418,5 +426,6 @@ object VideoEncoderAdvisor {
             PowerManager.THERMAL_STATUS_SHUTDOWN -> "Thermal Throttle"
             else -> "Nominal"
         }
+        return cachedThermalLabel
     }
 }

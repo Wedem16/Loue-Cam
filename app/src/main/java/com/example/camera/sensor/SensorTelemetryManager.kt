@@ -5,6 +5,9 @@ import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
+import android.os.Handler
+import android.os.HandlerThread
+import android.os.Process
 import com.example.camera.model.TelemetryState
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -26,10 +29,14 @@ class SensorTelemetryManager(context: Context) : SensorEventListener {
     )
     val telemetry: StateFlow<TelemetryState> = _telemetry.asStateFlow()
 
+    private var sensorThread: HandlerThread? = null
+    private var sensorHandler: Handler? = null
+
     private val rotationMatrix = FloatArray(9)
     private val orientationAngles = FloatArray(3)
     private var lastGyroTimestampNs: Long = 0L
-    private var lastEmitElapsedMs: Long = 0L
+    private var lastGyroEmitMs: Long = 0L
+    private var lastOrientationEmitMs: Long = 0L
     private var integratedOffsetX = 0f
     private var integratedOffsetY = 0f
 
@@ -42,24 +49,38 @@ class SensorTelemetryManager(context: Context) : SensorEventListener {
     @Volatile
     var cropMarginPercent: Int = 15
 
+    @Volatile
+    var isRecordingVideo: Boolean = false
+
     fun start() {
         val manager = sensorManager ?: return
+        stop()
+        val thread = HandlerThread("Optic600Sensors", Process.THREAD_PRIORITY_LOWEST).apply { start() }
+        val handler = Handler(thread.looper)
+        sensorThread = thread
+        sensorHandler = handler
         lastGyroTimestampNs = 0L
-        lastEmitElapsedMs = 0L
+        lastGyroEmitMs = 0L
+        lastOrientationEmitMs = 0L
+
+        // Deliver sensor callbacks on a low-priority background thread so Main Thread / UI never janks!
         gyroSensor?.let {
-            manager.registerListener(this, it, SensorManager.SENSOR_DELAY_UI)
+            manager.registerListener(this, it, SensorManager.SENSOR_DELAY_UI, handler)
         }
         if (rotationSensor != null) {
-            manager.registerListener(this, rotationSensor, SensorManager.SENSOR_DELAY_UI)
+            manager.registerListener(this, rotationSensor, SensorManager.SENSOR_DELAY_UI, handler)
         } else {
             accelSensor?.let {
-                manager.registerListener(this, it, SensorManager.SENSOR_DELAY_UI)
+                manager.registerListener(this, it, SensorManager.SENSOR_DELAY_UI, handler)
             }
         }
     }
 
     fun stop() {
         sensorManager?.unregisterListener(this)
+        sensorThread?.quitSafely()
+        sensorThread = null
+        sensorHandler = null
         lastGyroTimestampNs = 0L
         integratedOffsetX = 0f
         integratedOffsetY = 0f
@@ -78,7 +99,9 @@ class SensorTelemetryManager(context: Context) : SensorEventListener {
     }
 
     private fun handleGyroscope(event: SensorEvent) {
-        if (!eisEnabled) {
+        // During active video recording without Horizon Lock, hardware OIS/EIS stabilizes the stream —
+        // skip redundant preview gyro updates so GPU & compositor stay completely stutter-free.
+        if (!eisEnabled || (isRecordingVideo && !horizonLockEnabled)) {
             if (integratedOffsetX != 0f || integratedOffsetY != 0f) {
                 integratedOffsetX = 0f
                 integratedOffsetY = 0f
@@ -103,8 +126,9 @@ class SensorTelemetryManager(context: Context) : SensorEventListener {
         lastGyroTimestampNs = event.timestamp
 
         val nowMs = android.os.SystemClock.elapsedRealtime()
-        if (nowMs - lastEmitElapsedMs < 16L) return
-        lastEmitElapsedMs = nowMs
+        val intervalMs = if (isRecordingVideo) 50L else 33L
+        if (nowMs - lastGyroEmitMs < intervalMs) return
+        lastGyroEmitMs = nowMs
 
         _telemetry.update {
             it.copy(
@@ -116,6 +140,11 @@ class SensorTelemetryManager(context: Context) : SensorEventListener {
     }
 
     private fun handleRotationVector(event: SensorEvent) {
+        val nowMs = android.os.SystemClock.elapsedRealtime()
+        val intervalMs = if (isRecordingVideo && !horizonLockEnabled) 120L else 33L
+        if (nowMs - lastOrientationEmitMs < intervalMs) return
+        lastOrientationEmitMs = nowMs
+
         SensorManager.getRotationMatrixFromVector(rotationMatrix, event.values)
         SensorManager.getOrientation(rotationMatrix, orientationAngles)
         val pitchDeg = Math.toDegrees(orientationAngles[1].toDouble()).toFloat()
@@ -125,9 +154,6 @@ class SensorTelemetryManager(context: Context) : SensorEventListener {
         } else {
             0f
         }
-        val nowMs = android.os.SystemClock.elapsedRealtime()
-        if (nowMs - lastEmitElapsedMs < 20L) return
-        lastEmitElapsedMs = nowMs
 
         _telemetry.update {
             it.copy(
@@ -140,6 +166,11 @@ class SensorTelemetryManager(context: Context) : SensorEventListener {
     }
 
     private fun handleAccelerometer(event: SensorEvent) {
+        val nowMs = android.os.SystemClock.elapsedRealtime()
+        val intervalMs = if (isRecordingVideo && !horizonLockEnabled) 120L else 40L
+        if (nowMs - lastOrientationEmitMs < intervalMs) return
+        lastOrientationEmitMs = nowMs
+
         val ax = event.values[0]
         val ay = event.values[1]
         val az = event.values[2]
@@ -148,9 +179,6 @@ class SensorTelemetryManager(context: Context) : SensorEventListener {
             atan2(az.toDouble(), sqrt((ax * ax + ay * ay).toDouble()))
         ).toFloat()
         val horizonComp = if (horizonLockEnabled) (-rollDeg).coerceIn(-45f, 45f) else 0f
-        val nowMs = android.os.SystemClock.elapsedRealtime()
-        if (nowMs - lastEmitElapsedMs < 25L) return
-        lastEmitElapsedMs = nowMs
 
         _telemetry.update {
             it.copy(

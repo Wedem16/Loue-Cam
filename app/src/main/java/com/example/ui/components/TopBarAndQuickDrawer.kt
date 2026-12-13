@@ -228,7 +228,7 @@ fun HonorTopBar(
                         }
                         if (uiState.settings.videoFormat.isRawVideo) {
                             Text(
-                                text = if (uiState.liveVideoTelemetry.isRawVideo) "RAW DNG" else "RAW",
+                                text = "RAW",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = TelemetryEmerald,
                                 fontWeight = FontWeight.Bold,
@@ -254,7 +254,7 @@ fun HonorTopBar(
                             minOf(uiState.settings.videoFps.fps, hwSupportedMaxFps)
                         }
                         val effectiveResLabel = if (vt.activeWidth > 0) {
-                            if (vt.isRawVideo) "RAW" else vt.actualResolutionLabel(uiState.settings.videoResolution.shortLabel)
+                            vt.actualResolutionLabel(uiState.settings.videoResolution.shortLabel)
                         } else {
                             uiState.settings.videoResolution.shortLabel
                         }
@@ -472,10 +472,8 @@ fun QuickControlsDrawerOverlay(
                                 uiState.settings.videoResolution.width,
                                 uiState.settings.videoResolution.height
                             ) ?: uiState.settings.videoFps.fps
-                            val effRes = if (vt.activeWidth > 0 && !vt.isRawVideo) {
+                            val effRes = if (vt.activeWidth > 0) {
                                 vt.actualResolutionLabel(uiState.settings.videoResolution.shortLabel)
-                            } else if (vt.isRawVideo) {
-                                "RAW"
                             } else {
                                 uiState.settings.videoResolution.shortLabel
                             }
@@ -838,11 +836,10 @@ fun VideoSpecificationsSheet(
             ) {
                 Text("Frame Rate", style = MaterialTheme.typography.labelMedium, color = MutedSlate)
                 Text(
-                    text = when {
-                        s.videoFormat.isRawVideo && activeCam?.supportsRawVideo == true ->
-                            "RAW sensor max ${activeCam.maxRawVideoFps}fps"
-                        is60SupportedHere -> "${s.videoResolution.shortLabel} 60fps HW Ready"
-                        else -> "${s.videoResolution.shortLabel} max 30fps on this lens"
+                    text = if (is60SupportedHere) {
+                        "${s.videoResolution.shortLabel} 60fps HW Ready"
+                    } else {
+                        "${s.videoResolution.shortLabel} max 30fps on this lens"
                     },
                     style = MaterialTheme.typography.labelSmall,
                     color = if (is60SupportedHere) TelemetryEmerald else StudioAmber
@@ -886,18 +883,15 @@ fun VideoSpecificationsSheet(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text("Video Format & RAW / HDR", style = MaterialTheme.typography.labelMedium, color = MutedSlate)
-                val capBadge = buildString {
-                    if (activeCam?.supportsRawVideo == true) append("RAW DNG · ")
-                    append(if (activeCam?.supportsTenBitHdrVideo == true) "10-bit HDR" else "HEVC/MP4")
+                val capBadge = if (activeCam?.supportsTenBitHdrVideo == true) {
+                    "RAW 10-bit · HDR"
+                } else {
+                    "RAW Flat · MP4"
                 }
                 Text(
                     text = capBadge,
                     style = MaterialTheme.typography.labelSmall,
-                    color = if (activeCam?.supportsRawVideo == true || activeCam?.supportsTenBitHdrVideo == true) {
-                        TelemetryEmerald
-                    } else {
-                        StudioAmber
-                    }
+                    color = if (activeCam?.supportsTenBitHdrVideo == true) TelemetryEmerald else StudioAmber
                 )
             }
             Row(
@@ -909,8 +903,7 @@ fun VideoSpecificationsSheet(
                 VideoFormatOption.entries.forEach { fmt ->
                     val selected = s.videoFormat == fmt
                     val sub = when {
-                        fmt.isRawVideo && activeCam?.supportsRawVideo == true -> "CinemaDNG"
-                        fmt.isRawVideo -> "All-I RAW"
+                        fmt.isRawVideo -> if (activeCam?.supportsTenBitHdrVideo == true) "10-bit RAW" else "Flat MP4"
                         fmt.isWebm -> "WebM VP9"
                         fmt == VideoFormatOption.AV1_HDR -> "AV1"
                         fmt.isHdr10Bit -> "10-bit HDR"
